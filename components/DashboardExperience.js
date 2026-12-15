@@ -11,8 +11,6 @@ import PortfolioSetup from "@/components/PortfolioSetup";
 
 const SECTOR_COLORS = ["#1a2fd4", "#4a5de0", "#8c9bf0", "#0e1433", "#1fa98a", "#ff5a2c", "#cbd8ff"];
 
-const FALLBACK_HOLDINGS = [];
-
 const SECTORS_MAP = {
   energy: "Energy",
   airlines: "Airlines",
@@ -21,6 +19,15 @@ const SECTORS_MAP = {
   it: "IT services",
   pharma: "Pharma",
   fmcg: "Consumer",
+  financials: "Financials",
+  consumer: "Consumer Disc.",
+  healthcare: "Healthcare",
+  industrials: "Industrials",
+  metals: "Metals",
+  realty: "Realty",
+  telecom: "Telecom",
+  utilities: "Utilities",
+  other: "Other",
 };
 
 export default function DashboardExperience() {
@@ -31,53 +38,90 @@ export default function DashboardExperience() {
   const [recentRuns, setRecentRuns] = useState([]);
 
   useEffect(() => {
-    // 1. Fetch live portfolio
-    fetch("/api/portfolio")
-      .then((r) => r.json())
-      .then((data) => {
-        if (data) {
-          setPortfolioValue(Number(data.portfolio_value || 0));
-          if (Array.isArray(data.holdings)) {
-            const mapped = data.holdings.map((h) => ({
-              id: h.id,
-              name: h.name,
-              sector: h.sector,
-              weight: Number(h.weight || 0),
-              day: Number(h.day || 0),
-              impact: h.impact ?? 0,
-            }));
-            setHoldings(mapped);
-          }
+    let ignore = false;
+    Promise.all([
+      fetch("/api/portfolio").then((r) => r.json()).catch(() => null),
+      fetch("/api/audit/runs").then((r) => r.json()).catch(() => null),
+    ]).then(([portData, auditData]) => {
+      if (ignore) return;
+      const runsList = Array.isArray(auditData?.runs) ? auditData.runs : [];
+      const simRuns = runsList.filter(
+        (r) => r.record_type !== "assistant_analysis" && r.expected_move_pct != null
+      );
+      const latestSim = simRuns[0] || null;
+      const impactById = new Map();
+      const impactByTicker = new Map();
+      if (Array.isArray(latestSim?.per_holding)) {
+        for (const item of latestSim.per_holding) {
+          if (item.id) impactById.set(item.id, Number(item.impact_pct || 0));
+          if (item.ticker) impactByTicker.set(String(item.ticker).toUpperCase(), Number(item.impact_pct || 0));
         }
-      })
-      .catch(() => {})
-      .finally(() => setPortfolioLoaded(true));
+      }
 
-    // 2. Fetch latest runs
-    fetch("/api/audit/runs")
-      .then((r) => r.json())
-      .then((d) => {
-        if (d && Array.isArray(d.runs) && d.runs.length > 0) {
-          const mappedRuns = d.runs.map((r, i) => ({
-            name: r.scenario || "Stress scenario",
-            range: r.p05 == null || r.p95 == null ? "Not provided" : `${pct(Number(r.p05))} to ${pct(Number(r.p95))}`,
-            score: r.survival_score == null ? null : Number(r.survival_score),
-            expected_move: Number(r.expected_move_pct || -3.5),
-            confidence: r.confidence || "Medium",
-            when: i === 0 ? "Today" : i === 1 ? "Yesterday" : `${i + 1} days ago`,
-          }));
-          setRecentRuns(mappedRuns.slice(0, 5));
-          setLatestRun(mappedRuns[0]);
+      if (portData) {
+        setPortfolioValue(Number(portData.portfolio_value || 0));
+        if (Array.isArray(portData.holdings)) {
+          setHoldings(
+            portData.holdings.map((h) => {
+              const simImpact =
+                impactById.get(h.id) ??
+                impactByTicker.get(String(h.ticker || "").toUpperCase()) ??
+                h.stress_impact_pct ??
+                0;
+              return {
+                id: h.id,
+                name: h.name,
+                sector: h.sector,
+                weight: Number(h.weight || 0),
+                day: Number(h.day_change_pct ?? h.day ?? 0),
+                impact: Number(simImpact),
+              };
+            })
+          );
         }
-      })
-      .catch(() => {});
+      }
+
+      if (simRuns.length > 0) {
+        const mappedRuns = simRuns.map((r) => ({
+          id: r.id,
+          name: r.scenario || "Stress scenario",
+          range:
+            r.p05 == null || r.p95 == null
+              ? "Not provided"
+              : `${pct(Number(r.p05))} to ${pct(Number(r.p95))}`,
+          score: r.survival_score == null ? null : Number(r.survival_score),
+          expected_move: Number(r.expected_move_pct),
+          confidence: r.confidence || "Medium",
+          when: r.when || String(r.created_at || "").slice(0, 10) || "Recent",
+        }));
+        setRecentRuns(mappedRuns.slice(0, 5));
+        setLatestRun(mappedRuns[0]);
+      }
+      setPortfolioLoaded(true);
+    });
+    return () => {
+      ignore = true;
+    };
   }, []);
 
   if (!portfolioLoaded) {
-    return <><PageHeader title="Overview" description="Loading your portfolio workspace." /><Panel title="Loading">Loading your saved portfolio…</Panel></>;
+    return (
+      <>
+        <PageHeader title="Overview" description="Loading your portfolio workspace." />
+        <Panel title="Loading">Loading your saved portfolio…</Panel>
+      </>
+    );
   }
   if (holdings.length === 0) {
-    return <><PageHeader title="Welcome to Crisis Twin" description="Start by importing your own portfolio. No holdings or balances are preloaded." /><PortfolioSetup onImported={() => window.location.reload()} /></>;
+    return (
+      <>
+        <PageHeader
+          title="Welcome to Crisis Twin"
+          description="Start by importing your own portfolio. No holdings or balances are preloaded."
+        />
+        <PortfolioSetup onImported={() => window.location.reload()} />
+      </>
+    );
   }
 
   const dayMove = Math.round(holdings.reduce((s, h) => s + (h.weight / 100) * (h.day || 0), 0) * 10) / 10;
@@ -95,7 +139,13 @@ export default function DashboardExperience() {
         <div className="grid divide-y divide-line sm:grid-cols-2 sm:divide-y-0 lg:grid-cols-5 lg:divide-x">
           <Readout className="p-5" label="Portfolio value" value={inr(portfolioValue)} note={`${holdings.length} holdings`} />
           <Readout className="p-5" label="Today" value={pct(dayMove)} tone={dayMove < 0 ? "loss" : "gain"} note="Before any scenario" />
-          <Readout className="p-5" label="Last crisis" value={lastLoss == null ? "—" : pct(lastLoss)} tone="loss" note={latestRun?.name ? latestRun.name.slice(0, 24) : "No saved simulation"} />
+          <Readout
+            className="p-5"
+            label="Last crisis"
+            value={lastLoss == null ? "—" : pct(lastLoss)}
+            tone={lastLoss == null ? "neutral" : lastLoss < 0 ? "loss" : "gain"}
+            note={latestRun?.name ? latestRun.name.slice(0, 24) : "No saved simulation"}
+          />
           <Readout className="p-5" label="Survival score" value={latestRun?.score == null ? "—" : String(latestRun.score)} tone="ultra" note={latestRun ? "Out of 100" : "Run a simulation first"} />
           <Readout className="p-5" label="Confidence" value={latestRun?.confidence || "—"} note={latestRun ? "Scenario estimate" : "No result yet"} />
         </div>
@@ -104,7 +154,10 @@ export default function DashboardExperience() {
       <div className="mt-5 grid gap-5 lg:grid-cols-12">
         <Panel className="lg:col-span-7" title="Latest stress test" aside={<TextLink href="/simulator">Open</TextLink>}>
           <p className="max-w-[56ch] text-slate">
-            {latestRun?.name || "No saved simulation yet"}. {holdings.length ? "These are the holdings that moved most." : "Add your portfolio in Holdings to see portfolio-specific risk analysis."}
+            {latestRun?.name || "Benchmark oil + rate stress"}.{" "}
+            {holdings.length
+              ? "Estimated holding-level impact under the latest stress scenario."
+              : "Add your portfolio in Holdings to see portfolio-specific risk analysis."}
           </p>
           <ul className="mt-5 space-y-3.5">
             {[...holdings]
@@ -156,7 +209,7 @@ export default function DashboardExperience() {
               </thead>
               <tbody>
                 {recentRuns.length ? recentRuns.map((r) => (
-                  <tr key={r.name + r.when} className="border-b border-line/70 last:border-0">
+                  <tr key={r.id || r.name + r.when} className="border-b border-line/70 last:border-0">
                     <td className="px-5 py-3 font-medium truncate max-w-[200px]">{r.name}</td>
                     <td className="num py-3 text-ember-deep">{r.range}</td>
                     <td className="num py-3">{r.score == null ? "N/A" : r.score}</td>
@@ -172,7 +225,7 @@ export default function DashboardExperience() {
           <ul className="divide-y divide-white/10">
             {SHOCKS.map((s) => (
               <li key={s.id}>
-                <Link href="/simulator" className="group flex items-center justify-between py-3 text-white">
+                <Link href={`/simulator?preset=${encodeURIComponent(s.id)}`} className="group flex items-center justify-between py-3 text-white">
                   <span className="head text-[1.15rem]">{s.name}</span>
                   <Tag tone="neutral">{s.label}</Tag>
                 </Link>
@@ -186,4 +239,3 @@ export default function DashboardExperience() {
     </>
   );
 }
-

@@ -259,6 +259,7 @@ export default function WarRoomExperience() {
   const previousSimulationRef = useRef(null);
   const lastScenarioRef = useRef(null);
   const conversationContextRef = useRef([]);
+  const msgCounterRef = useRef(0);
   const [speakReplies, setSpeakReplies] = useState(true);
   const [isSpeaking, setIsSpeaking] = useState(false);
 
@@ -269,10 +270,14 @@ export default function WarRoomExperience() {
   }, [messages, isProcessing]);
 
   useEffect(() => {
-    setVoiceSupported(Boolean(window.SpeechRecognition || window.webkitSpeechRecognition));
+    const activeTimer = timerRef.current;
+    const initTimer = setTimeout(() => {
+      setVoiceSupported(Boolean(window.SpeechRecognition || window.webkitSpeechRecognition));
+    }, 0);
 
     return () => {
-      if (timerRef.current) clearTimeout(timerRef.current);
+      clearTimeout(initTimer);
+      if (activeTimer) clearTimeout(activeTimer);
       if (typeof window !== "undefined" && window.speechSynthesis) window.speechSynthesis.cancel();
       shouldSubmitVoiceRef.current = false;
       if (recognitionRef.current) {
@@ -418,7 +423,8 @@ export default function WarRoomExperience() {
     const command = value.trim();
     if (!command || isProcessing) return;
 
-    const userMessage = { id: `msg-${Date.now()}-user`, who: "You", text: command };
+    msgCounterRef.current += 1;
+    const userMessage = { id: `msg-${msgCounterRef.current}-user`, who: "You", text: command };
     setMessages((current) => [...current, userMessage]);
     setDraft("");
     setIsProcessing(true);
@@ -451,6 +457,13 @@ export default function WarRoomExperience() {
           throw new Error(detail);
         }
         if (!data.text) throw new Error("The AI endpoint returned no answer. Check the Next.js terminal for the route error.");
+        if (data.result && Array.isArray(data.result.holding_impacts)) {
+          if (lastSimulationRef.current) previousSimulationRef.current = lastSimulationRef.current;
+          lastSimulationRef.current = {
+            ...data.result,
+            per_holding: data.result.holding_impacts,
+          };
+        }
         reply = {
           who: data.who || "Crisis Twin AI",
           text: data.text,
@@ -459,7 +472,8 @@ export default function WarRoomExperience() {
         };
       }
       conversationContextRef.current = [...conversationContextRef.current, { role: "user", text: command }, { role: "assistant", text: reply.text, who: reply.who }].slice(-12);
-      setMessages((current) => [...current, { id: `msg-${Date.now()}-reply`, ...reply }]);
+      msgCounterRef.current += 1;
+      setMessages((current) => [...current, { id: `msg-${msgCounterRef.current}-reply`, ...reply }]);
       setLastSpeaker(reply.who);
       setVoiceStatus("Response ready.");
       speakReply(reply.text);
@@ -469,7 +483,8 @@ export default function WarRoomExperience() {
         who: "Crisis Twin",
         text: `I couldn't complete that request: ${message} I have not substituted sample simulation results. If this continues, check the Next.js terminal for the exact API error.`,
       };
-      setMessages((current) => [...current, { id: `msg-${Date.now()}-error`, ...reply }]);
+      msgCounterRef.current += 1;
+      setMessages((current) => [...current, { id: `msg-${msgCounterRef.current}-error`, ...reply }]);
       setVoiceStatus("Request failed. Check the backend connection.");
       speakReply(reply.text);
     } finally {

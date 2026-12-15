@@ -44,6 +44,27 @@
   "profiles": [],
   "runs": [
     {
+      "id": "run-1794330127100",
+      "scenario_name": "What if a major geopolitical conflict disrupts shipping routes, spiking oil and ",
+      "shocks_json": "{\"shocks\":[{\"factor\":\"oil_price\",\"label\":\"Oil price\",\"value\":35,\"unit\":\"%\"},{\"factor\":\"policy_rate\",\"label\":\"Policy rate\",\"value\":50,\"unit\":\" bps\"},{\"factor\":\"usd_inr\",\"label\":\"Rupee vs dollar\",\"value\":8,\"unit\":\"%\"},{\"factor\":\"volatility\",\"label\":\"Market volatility\",\"value\":50,\"unit\":\"%\"}],\"horizon_days\":30}",
+      "horizon_days": 30,
+      "expected_move_pct": 7.2,
+      "after_fix_pct": 7.4,
+      "p05": -2.2,
+      "p95": 12.7,
+      "cvar95": -4.6,
+      "survival_score": 100,
+      "confidence": "medium",
+      "in_fitted_range": 1,
+      "hidden_risk": "TATA CONSULTANCY SERV LT (it) accounts for 20% of the portfolio with a simulated -2.9% drawdown.",
+      "fix_description": "Trim TATA CONSULTANCY SERV LT by 6 pts and reallocate to cash/defensives to improve expected move from 7.2% to 7.4%.",
+      "model_version": "quant-factor-sensitivity-v1",
+      "methodology": "Sector factor sensitivity stress engine",
+      "per_holding_json": "[{\"id\":\"holding-mvwlw2jp-2o8d4\",\"name\":\"TATA CONSULTANCY SERV LT\",\"ticker\":\"TCS.NS\",\"sector\":\"it\",\"weight\":20,\"beta\":0.9,\"impact_pct\":-2.9,\"current_value\":70000,\"shocked_value\":67970,\"value_delta\":-2030,\"breakdown\":[{\"factor\":\"oil_price\",\"value_pct\":-2.2},{\"factor\":\"policy_rate\",\"value_pct\":-0.9},{\"factor\":\"usd_inr\",\"value_pct\":2.7},{\"factor\":\"volatility\",\"value_pct\":-2.6}]},{\"id\":\"holding-mvwlw2jp-6foxk\",\"name\":\"RELIANCE INDUSTRIES LTD\",\"ticker\":\"RELIANCE.NS\",\"sector\":\"energy\",\"weight\":80,\"beta\":0.85,\"impact_pct\":9.7,\"current_value\":280000,\"shocked_value\":307160,\"value_delta\":27160,\"breakdown\":[{\"factor\":\"oil_price\",\"value_pct\":11.3},{\"factor\":\"policy_rate\",\"value_pct\":-0.4},{\"factor\":\"usd_inr\",\"value_pct\":0.9},{\"factor\":\"volatility\",\"value_pct\":-2.1}]}]",
+      "risk_contribution_json": "[{\"id\":\"holding-mvwlw2jp-2o8d4\",\"name\":\"TATA CONSULTANCY SERV LT\",\"share\":100}]",
+      "created_at": "2026-11-10T17:02:07.100Z"
+    },
+    {
       "id": "voice-simulation-mvwju1fw-fkmd1",
       "scenario_name": "oil_price stress test",
       "shocks_json": "{\"source\":\"voice_assistant\",\"factor\":\"oil_price\",\"shock\":\"20%\",\"horizon_days\":30,\"assumption\":\"Uses the app sector-sensitivity heuristic. The coefficients are illustrative assumptions, not empirically calibrated estimates.\",\"methodology\":\"heuristic_scenario_not_forecast\",\"question\":\"Run or 20% oil shock against my portfolio\",\"answer\":\"Oil‑price shock (20 % rise, 30‑day horizon) - Portfolio moves up ~3.3 % – you’d see a gain of about ₹13.9 k on a ₹425 k book. - Why it rises – Reliance (energy) is the biggest driver. A higher oil price boosts its refining margin, so the model gives it a +6.9 % impact (~₹16.9 k). - Why it falls – TCS (IT) is hit by the shock, losing about 1.7 % (~₹3.1 k). - Net effect – the energy exposure outweighs the IT drag, so the portfolio benefits. Key assumptions & limits - Uses a simple sector‑sensitivity heuristic; coefficients are illustrative, not calibrated to real data. - Prices are demo values, not live market quotes. - The result is a low‑confidence, illustrative scenario, not a forecast or investment advice. - No other factors (FX, policy rates, broader equity moves) were included. If you want to see how other shocks (policy rate, geopolitical risk, broad equity) would play out, let me know.\",\"tool_calls\":[\"run_stress_test\"]}",
@@ -100,6 +121,102 @@
       "response": "Oil‑price shock (20 % rise, 30‑day horizon) - Portfolio moves up ~3.3 % – you’d see a gain of about ₹13.9 k on a ₹425 k book. - Why it rises – Reliance (energy) is the biggest driver. A higher oil price boosts its refining margin, so the model gives it a +6.9 % impact (~₹16.9 k). - Why it falls – TCS (IT) is hit by the shock, losing about 1.7 % (~₹3.1 k). - Net effect – the energy exposure outweighs the IT drag, so the portfolio benefits. Key assumptions & limits - Uses a simple sector‑sensitivity heuristic; coefficients are illustrative, not calibrated to real data. - Prices are demo values, not live market quotes. - The result is a low‑confidence, illustrative scenario, not a forecast or investment advice. - No other factors (FX, policy rates, broader equity moves) were included. If you want to see how other shocks (policy rate, geopolitical risk, broad equity) would play out, let me know.",
       "confidence": "low",
       "created_at": "2026-10-31T15:21:34.412Z"
+    },
+    {
+      "id": 1794330122474.0876,
+      "run_id": "voice-simulation-mvwju1fw-fkmd1",
+      "agent": "Bull",
+      "response": "Reliance gains +6.928% on gross refining margin (GRM) expansion, while TCS holds steady at -1.732% supported by USD generic realizations. Domestic mutual fund SIP inflows (~₹20,000+ Cr/month) create a solid valuation floor—panic selling the entire portfolio locks in transient factor drawdowns.",
+      "confidence": 3,
+      "created_at": "2026-11-10T17:02:02.474Z"
+    },
+    {
+      "id": 1794330122474.6284,
+      "run_id": "voice-simulation-mvwju1fw-fkmd1",
+      "agent": "Bear",
+      "response": "Two resilient names do not cancel three heavy losers. TCS plunges -1.732% on ATF fuel spikes and Reliance drops 6.928% as higher borrowing costs choke auto demand. Together with HDFC Bank, those three make up 17.2% of the book. As India's CAD widens, FII equity outflows will punish these cyclical heavyweights further.",
+      "confidence": 4,
+      "created_at": "2026-11-10T17:02:02.474Z"
+    },
+    {
+      "id": 1794330122474.1008,
+      "run_id": "voice-simulation-mvwju1fw-fkmd1",
+      "agent": "Risk Auditor",
+      "response": "HDFC Bank and Reliance share retail vehicle-financing and credit sensitivity, representing 17.2% of total assets. During acute rate stress, their empirical correlation spikes toward 0.82, eliminating theoretical diversification benefits. A targeted reallocation toward defensives is essential.",
+      "confidence": 4,
+      "created_at": "2026-11-10T17:02:02.474Z"
+    },
+    {
+      "id": 1794330122497.048,
+      "run_id": "voice-simulation-mvwju1fw-fkmd1",
+      "agent": "Bull",
+      "response": "Reliance gains +6.928% on gross refining margin (GRM) expansion, while TCS holds steady at -1.732% supported by USD generic realizations. Domestic mutual fund SIP inflows (~₹20,000+ Cr/month) create a solid valuation floor—panic selling the entire portfolio locks in transient factor drawdowns.",
+      "confidence": 3,
+      "created_at": "2026-11-10T17:02:02.497Z"
+    },
+    {
+      "id": 1794330122497.5889,
+      "run_id": "voice-simulation-mvwju1fw-fkmd1",
+      "agent": "Bear",
+      "response": "Two resilient names do not cancel three heavy losers. TCS plunges -1.732% on ATF fuel spikes and Reliance drops 6.928% as higher borrowing costs choke auto demand. Together with HDFC Bank, those three make up 17.2% of the book. As India's CAD widens, FII equity outflows will punish these cyclical heavyweights further.",
+      "confidence": 4,
+      "created_at": "2026-11-10T17:02:02.497Z"
+    },
+    {
+      "id": 1794330122497.2827,
+      "run_id": "voice-simulation-mvwju1fw-fkmd1",
+      "agent": "Risk Auditor",
+      "response": "HDFC Bank and Reliance share retail vehicle-financing and credit sensitivity, representing 17.2% of total assets. During acute rate stress, their empirical correlation spikes toward 0.82, eliminating theoretical diversification benefits. A targeted reallocation toward defensives is essential.",
+      "confidence": 4,
+      "created_at": "2026-11-10T17:02:02.497Z"
+    },
+    {
+      "id": 1794330138760.5295,
+      "run_id": "run-1794330127100",
+      "agent": "Bull",
+      "response": "RELIANCE INDUSTRIES LTD gains +9.7% on gross refining margin (GRM) expansion, while TATA CONSULTANCY SERV LT holds steady at -2.9% supported by USD generic realizations. Domestic mutual fund SIP inflows (~₹20,000+ Cr/month) create a solid valuation floor—panic selling the entire portfolio locks in transient factor drawdowns.",
+      "confidence": 3,
+      "created_at": "2026-11-10T17:02:18.760Z"
+    },
+    {
+      "id": 1794330138760.753,
+      "run_id": "run-1794330127100",
+      "agent": "Bear",
+      "response": "Two resilient names do not cancel three heavy losers. TATA CONSULTANCY SERV LT plunges -2.9% on ATF fuel spikes and RELIANCE INDUSTRIES LTD drops 9.7% as higher borrowing costs choke auto demand. Together with HDFC Bank, those three make up 117.2% of the book. As India's CAD widens, FII equity outflows will punish these cyclical heavyweights further.",
+      "confidence": 4,
+      "created_at": "2026-11-10T17:02:18.760Z"
+    },
+    {
+      "id": 1794330138760.588,
+      "run_id": "run-1794330127100",
+      "agent": "Risk Auditor",
+      "response": "HDFC Bank and RELIANCE INDUSTRIES LTD share retail vehicle-financing and credit sensitivity, representing 97.2% of total assets. During acute rate stress, their empirical correlation spikes toward 0.82, eliminating theoretical diversification benefits. A targeted reallocation toward defensives is essential.",
+      "confidence": 4,
+      "created_at": "2026-11-10T17:02:18.760Z"
+    },
+    {
+      "id": 1794330138778.9885,
+      "run_id": "run-1794330127100",
+      "agent": "Bull",
+      "response": "RELIANCE INDUSTRIES LTD gains +9.7% on gross refining margin (GRM) expansion, while TATA CONSULTANCY SERV LT holds steady at -2.9% supported by USD generic realizations. Domestic mutual fund SIP inflows (~₹20,000+ Cr/month) create a solid valuation floor—panic selling the entire portfolio locks in transient factor drawdowns.",
+      "confidence": 3,
+      "created_at": "2026-11-10T17:02:18.778Z"
+    },
+    {
+      "id": 1794330138778.0146,
+      "run_id": "run-1794330127100",
+      "agent": "Bear",
+      "response": "Two resilient names do not cancel three heavy losers. TATA CONSULTANCY SERV LT plunges -2.9% on ATF fuel spikes and RELIANCE INDUSTRIES LTD drops 9.7% as higher borrowing costs choke auto demand. Together with HDFC Bank, those three make up 117.2% of the book. As India's CAD widens, FII equity outflows will punish these cyclical heavyweights further.",
+      "confidence": 4,
+      "created_at": "2026-11-10T17:02:18.778Z"
+    },
+    {
+      "id": 1794330138778.279,
+      "run_id": "run-1794330127100",
+      "agent": "Risk Auditor",
+      "response": "HDFC Bank and RELIANCE INDUSTRIES LTD share retail vehicle-financing and credit sensitivity, representing 97.2% of total assets. During acute rate stress, their empirical correlation spikes toward 0.82, eliminating theoretical diversification benefits. A targeted reallocation toward defensives is essential.",
+      "confidence": 4,
+      "created_at": "2026-11-10T17:02:18.778Z"
     }
   ],
   "drill_results": [],
