@@ -1,16 +1,9 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState } from "react";
 
 export default function Sliders({ items, values, onChange }) {
   const [internalVals, setInternalVals] = useState(() => Object.fromEntries(items.map((i) => [i.id, i.value])));
-
-  useEffect(() => {
-    if (values) {
-      setInternalVals(values);
-    }
-  }, [values]);
-
   const vals = values ?? internalVals;
 
   const handleChange = (id, numVal) => {

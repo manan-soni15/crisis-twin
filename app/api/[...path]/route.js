@@ -1,9 +1,20 @@
 import { handleGroqChatBody } from '@/lib/server/groq-voice-war-room-chat.js';
 import { readStore, mutateStore, now } from '@/lib/server/store';
-import { runQuantSimulation, SECTOR_DEFAULT_BETAS } from '@/lib/server/quant-engine.js';
-import { runPropagation } from '@/lib/server/propagation-engine.js';
+import { runQuantSimulation } from '@/lib/server/quant-engine.js';
+import {
+  MACRO_SHOCKS,
+  runPropagation,
+  runPropagationForShocks,
+} from '@/lib/server/propagation-engine.js';
 import { generateAdversarialDebate } from '@/lib/server/debate-orchestrator.js';
 import { parseScenarioWithLlama, parseScenarioRules } from '@/lib/server/scenario-parser.js';
+import {
+  buildPortfolioSnapshot,
+  fetchYahooQuoteForTicker,
+  findHoldingForTrade,
+  normalizeSector,
+  resolveBeta,
+} from '@/lib/server/portfolio.js';
 
 const json = (data, status = 200) => Response.json(data, { status });
 const err = (message, status = 400) => json({ detail: message, message }, status);
@@ -11,105 +22,41 @@ const num = (v, d = 0) => (Number.isFinite(Number(v)) ? Number(v) : d);
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
-function resolveBeta(sector, rawBeta) {
-  const b = Number(rawBeta);
-  if (Number.isFinite(b) && b > 0 && b !== 1) return b;
-  const key = String(sector || 'other').toLowerCase();
-  return SECTOR_DEFAULT_BETAS[key] ?? (Number.isFinite(b) && b > 0 ? b : 1.0);
-}
-
-function portfolio(db) {
-  const p = db.portfolios.find((x) => x.id === 'default') || { cash_balance: 0 };
-  const cash = num(p.cash_balance);
-  const trades = db.paper_trades.filter((x) => x.portfolio_id === 'default');
-  const reservedCash = trades
-    .filter((x) => x.status === 'PENDING' && x.side === 'buy')
-    .reduce((s, x) => s + num(x.total_val), 0);
-  const holdings = db.holdings
-    .filter((h) => h.portfolio_id === 'default')
-    .map((h) => {
-      const hasCurrentPrice =
-        Number.isFinite(Number(h.current_price)) &&
-        h.current_price !== null &&
-        h.current_price !== '' &&
-        Number(h.current_price) > 0;
-      const price = hasCurrentPrice ? num(h.current_price) : null;
-      const avgBuyPrice =
-        Number.isFinite(Number(h.avg_buy_price)) && Number(h.avg_buy_price) > 0
-          ? num(h.avg_buy_price)
-          : null;
-      const val = price === null ? null : num(h.quantity) * price;
-      const investedValue = avgBuyPrice === null ? null : num(h.quantity) * avgBuyPrice;
-      const unrealizedPnl = val === null || investedValue === null ? null : val - investedValue;
-      const reserved = db.paper_trades
-        .filter((x) => x.status === 'PENDING' && x.side === 'sell' && x.holding_id === h.id)
-        .reduce((s, x) => s + num(x.quantity), 0);
-      const beta = resolveBeta(h.sector, h.beta);
-      return {
-        id: h.id,
-        name: h.name,
-        ticker: h.ticker,
-        sector: h.sector,
-        weight: h.weight,
-        beta,
-        day: num(h.day_change_pct, 0),
-        day_change_pct: num(h.day_change_pct, 0),
-        quantity: h.quantity,
-        reserved_quantity: reserved,
-        available_quantity: Math.max(0, h.quantity - reserved),
-        current_price: price,
-        current_price_available: price !== null,
-        avg_buy_price: avgBuyPrice,
-        purchase_date: h.purchase_date || null,
-        invested_value: investedValue === null ? null : Math.round(investedValue * 100) / 100,
-        unrealized_pnl: unrealizedPnl === null ? null : Math.round(unrealizedPnl * 100) / 100,
-        return_pct:
-          unrealizedPnl === null || investedValue === null || investedValue <= 0
-            ? null
-            : Math.round((unrealizedPnl / investedValue) * 10000) / 100,
-        value: val === null ? null : Math.round(val * 100) / 100,
-      };
-    });
-  const equity = holdings.reduce((s, h) => s + (h.value ?? 0), 0);
-  const investedKnown = holdings.every((h) => h.invested_value !== null);
-  const invested = holdings.reduce((s, h) => s + (h.invested_value ?? 0), 0);
-  const unrealizedPnl =
-    holdings.every((h) => h.current_price_available && h.invested_value !== null)
-      ? equity - invested
-      : null;
-  const total = equity + cash;
-  holdings.forEach(
-    (h) => (h.weight = total > 0 && h.value !== null ? Math.round((h.value / total) * 10000) / 100 : 0)
-  );
-  const isLive = p.price_status === 'live_yahoo_finance';
-  return {
-    portfolio_id: 'default',
-    portfolio_value: Math.round(total * 100) / 100,
-    invested_amount: investedKnown ? Math.round(invested * 100) / 100 : null,
-    unrealized_pnl: unrealizedPnl === null ? null : Math.round(unrealizedPnl * 100) / 100,
-    return_pct:
-      unrealizedPnl === null || !investedKnown || invested <= 0
-        ? null
-        : Math.round((unrealizedPnl / invested) * 10000) / 100,
-    cash_balance: cash,
-    reserved_cash: reservedCash,
-    available_cash: Math.max(0, cash - reservedCash),
-    total_equity_value: Math.round(equity * 100) / 100,
-    valuation_complete: holdings.every((h) => h.current_price_available),
-    valuation_note: holdings.every((h) => h.current_price_available)
-      ? isLive
-        ? `Quotes refreshed from market data as of ${p.price_as_of || 'recent check'}.`
-        : 'All holdings have stored current prices; click Refresh Prices to pull latest market quotes.'
-      : 'One or more holdings lack a current price. Portfolio totals exclude unpriced holdings and are incomplete.',
-    holdings,
-    pending_orders_count: trades.filter((x) => x.status === 'PENDING').length,
-    last_updated: p.updated_at || now(),
-    is_live: isLive,
-    price_status: p.price_status || 'manual_or_imported',
-    price_source: p.price_source || 'manual_or_imported',
-    price_as_of: p.price_as_of || null,
-  };
-}
+const SHOCK_PRESETS = {
+  oil: {
+    scenario_name: 'Oil +25% and rates +100 bps',
+    shocks: [
+      { factor: 'oil_price', change_pct: 25 },
+      { factor: 'policy_rate', change_bps: 100 },
+    ],
+    horizon_days: 10,
+  },
+  rates: {
+    scenario_name: 'Interest-rate hike +150 bps',
+    shocks: [
+      { factor: 'policy_rate', change_bps: 150 },
+      { factor: 'volatility', change_pct: 20 },
+    ],
+    horizon_days: 10,
+  },
+  conflict: {
+    scenario_name: 'Geopolitical conflict and shipping disruption',
+    shocks: [
+      { factor: 'oil_price', change_pct: 35 },
+      { factor: 'geopolitical_risk', change_pct: 30 },
+      { factor: 'volatility', change_pct: 40 },
+    ],
+    horizon_days: 30,
+  },
+  scandal: {
+    scenario_name: 'Major corporate governance & credit shock',
+    shocks: [
+      { factor: 'volatility', change_pct: 40 },
+      { factor: 'broad_equity', change_pct: -10 },
+    ],
+    horizon_days: 10,
+  },
+};
 
 function deriveRunMitigation(r) {
   const perHolding = (() => {
@@ -122,7 +69,12 @@ function deriveRunMitigation(r) {
     }
   })();
   const expected = r.expected_move_pct ?? null;
-  if (r.after_fix_pct !== undefined && r.after_fix_pct !== null && r.hidden_risk && r.fix_description) {
+  if (
+    r.after_fix_pct !== undefined &&
+    r.after_fix_pct !== null &&
+    r.hidden_risk &&
+    r.fix_description
+  ) {
     return {
       after_fix_pct: Number(r.after_fix_pct),
       hidden_risk: r.hidden_risk,
@@ -163,13 +115,19 @@ function deriveRunMitigation(r) {
   const hiddenRisk =
     r.hidden_risk ||
     (top2
-      ? `${top1.name} (${top1.sector || 'equity'}) and ${top2.name} (${top2.sector || 'equity'}) make up ${combinedWeight}% of the portfolio and suffer correlated drawdown (${top1.impact_pct}% and ${top2.impact_pct}%) under this scenario.`
+      ? `${top1.name} (${top1.sector || 'equity'}) and ${top2.name} (${
+          top2.sector || 'equity'
+        }) make up ${combinedWeight}% of the portfolio and suffer correlated drawdown (${
+          top1.impact_pct
+        }% and ${top2.impact_pct}%) under this scenario.`
       : `${top1.name} accounts for ${w1}% of portfolio weight with a simulated ${top1.impact_pct}% drawdown.`);
 
   const fixDescription =
     r.fix_description ||
     (top2
-      ? `Trim ${top1.name} by ${trim1} pts and ${top2.name} by ${trim2} pts, reallocating ${Math.round((trim1 + trim2) * 10) / 10}% into defensive cash/pharma reserves to soften expected drawdown from ${expected}% to ${afterFixPct}%.`
+      ? `Trim ${top1.name} by ${trim1} pts and ${top2.name} by ${trim2} pts, reallocating ${
+          Math.round((trim1 + trim2) * 10) / 10
+        }% into defensive cash/pharma reserves to soften expected drawdown from ${expected}% to ${afterFixPct}%.`
       : `Trim ${top1.name} by ${trim1} pts and shift proceeds to defensive reserves to reduce drawdown from ${expected}% to ${afterFixPct}%.`);
 
   return {
@@ -181,7 +139,7 @@ function deriveRunMitigation(r) {
 }
 
 function asAudit(db, r) {
-  const logs = db.agent_logs
+  const logs = (db.agent_logs || [])
     .filter((l) => l.run_id === r.id)
     .map((l) => ({ agent: l.agent, text: l.response, confidence: l.confidence }));
   const derived = deriveRunMitigation(r);
@@ -193,6 +151,7 @@ function asAudit(db, r) {
     confidence: String(r.confidence || 'low').replace(/^./, (c) => c.toUpperCase()),
     methodology: r.methodology || 'Quantitative scenario engine',
     shocks: r.shocks_json,
+    horizon_days: r.horizon_days ?? null,
     expected_move_pct: r.expected_move_pct ?? null,
     after_fix_pct: derived.after_fix_pct ?? null,
     survival_score: r.survival_score ?? null,
@@ -209,51 +168,10 @@ function asAudit(db, r) {
     saved_by_user: Boolean(r.saved_by_user),
     p05: r.p05 ?? null,
     p95: r.p95 ?? null,
+    cvar95: r.cvar95 ?? null,
     created_at: r.created_at || null,
     per_holding: derived.per_holding,
   };
-}
-
-async function fetchYahooQuoteForTicker(rawTicker) {
-  const clean = String(rawTicker || '').trim().toUpperCase();
-  if (!clean) return null;
-  const candidates = /\.[A-Z]{1,4}$/.test(clean)
-    ? [clean]
-    : [`${clean}.NS`, `${clean}.BO`, clean];
-
-  for (const symbol of candidates) {
-    try {
-      const endpoint = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=1d&range=2d`;
-      const res = await fetch(endpoint, {
-        headers: {
-          Accept: 'application/json',
-          'User-Agent': 'CrisisTwin/1.0 market-refresh',
-        },
-        signal: AbortSignal.timeout(3500),
-        cache: 'no-store',
-      });
-      if (!res.ok) continue;
-      const data = await res.json();
-      const meta = data?.chart?.result?.[0]?.meta;
-      const regularPrice = Number(meta?.regularMarketPrice);
-      const prevClose = Number(meta?.chartPreviousClose ?? meta?.previousClose);
-      if (Number.isFinite(regularPrice) && regularPrice > 0) {
-        const dayChangePct =
-          Number.isFinite(prevClose) && prevClose > 0
-            ? Math.round(((regularPrice - prevClose) / prevClose) * 10000) / 100
-            : 0;
-        return {
-          symbol,
-          price: Math.round(regularPrice * 100) / 100,
-          day_change_pct: dayChangePct,
-          currency: meta?.currency || 'INR',
-        };
-      }
-    } catch {
-      // Try next symbol candidate
-    }
-  }
-  return null;
 }
 
 const HISTORICAL_CRISES = {
@@ -271,6 +189,7 @@ const HISTORICAL_CRISES = {
       { factor: 'policy_rate', change_bps: 150 },
       { factor: 'usd_inr', change_pct: 12 },
       { factor: 'oil_price', change_pct: -25 },
+      { factor: 'broad_equity', change_pct: -22 },
     ],
     horizon_days: 45,
   },
@@ -287,6 +206,7 @@ const HISTORICAL_CRISES = {
       { factor: 'volatility', change_pct: 55 },
       { factor: 'oil_price', change_pct: 30 },
       { factor: 'geopolitical_risk', change_pct: 40 },
+      { factor: 'broad_equity', change_pct: -18 },
     ],
     horizon_days: 30,
   },
@@ -324,44 +244,225 @@ const HISTORICAL_CRISES = {
   },
 };
 
-function findHoldingForTrade(holdings, identifier, actionText = '') {
-  if (!Array.isArray(holdings) || !holdings.length) return null;
-  const raw = String(identifier || '').trim();
-  const lower = raw.toLowerCase();
-  // 1. Exact ID match
-  let match = holdings.find((h) => h.id === raw);
-  if (match) return match;
-  // 2. Ticker or name fragment match
-  if (lower) {
-    match = holdings.find(
-      (h) =>
-        String(h.ticker || '').toLowerCase() === lower ||
-        String(h.ticker || '').toLowerCase().includes(lower) ||
-        String(h.name || '').toLowerCase().includes(lower)
-    );
-    if (match) return match;
+function generateCurve(depth, recover, n = 61) {
+  const out = [];
+  for (let t = 0; t < n; t += 1) {
+    let v;
+    if (t < 8) v = 100 - t * 0.35;
+    else if (t < 32) {
+      const k = (t - 8) / 24;
+      v = 97.2 - depth * (1 - Math.pow(1 - k, 1.6));
+    } else {
+      v = 97.2 - depth + (t - 32) * recover;
+    }
+    v += Math.sin(t * 1.7) * 0.5 + Math.sin(t * 0.63) * 0.7;
+    out.push(Math.round(v * 10) / 10);
   }
-  // 3. Sector / keyword fallback for Debate Room quick actions ("tata" -> auto, "indigo" -> airlines, "hdfc" -> banks, "sun" -> pharma, "itc" -> fmcg)
-  const sectorMap = {
-    tata: 'auto',
-    auto: 'auto',
-    indigo: 'airlines',
-    airlines: 'airlines',
-    hdfc: 'banks',
-    bank: 'banks',
-    sun: 'pharma',
-    pharma: 'pharma',
-    itc: 'fmcg',
-    fmcg: 'fmcg',
-    reliance: 'energy',
-    energy: 'energy',
+  return out;
+}
+
+function buildReplayForCrisis(crisisId, pData) {
+  const base = HISTORICAL_CRISES[crisisId] || HISTORICAL_CRISES['2020'];
+  if (!pData.holdings.length) {
+    const rawCurve = generateCurve(base.raw, base.recover);
+    const adjCurve = generateCurve(base.adj, base.recover * 0.6);
+    const lossRaw = Math.round(100 - Math.min(...rawCurve));
+    const lossAdj = Math.round(100 - Math.min(...adjCurve));
+    return {
+      ...base,
+      loss_raw: lossRaw,
+      loss_adj: lossAdj,
+      predicted_loss: Math.max(0, lossRaw - base.miss),
+      raw_curve: rawCurve,
+      adj_curve: adjCurve,
+      top_losers: [],
+      mitigation_summary: 'Import or add holdings to customize historical replay to your portfolio.',
+      portfolio_customized: false,
+    };
+  }
+
+  const sim = runQuantSimulation(pData, {
+    scenario_name: base.label,
+    shocks: base.shocks,
+    horizon_days: base.horizon_days,
+  });
+  const rawLoss = Math.max(
+    4,
+    Math.min(55, Math.round(Math.max(Math.abs(sim.p05), Math.abs(sim.expected_move_pct)) * 1.15 * 10) / 10)
+  );
+  const rawAdj = Math.max(
+    2,
+    Math.round(Math.abs(sim.after_fix_pct ?? sim.expected_move_pct * 0.65) * 1.05 * 10) / 10
+  );
+  const adjLoss = Math.min(rawLoss - 1.5, rawAdj);
+  const rawCurve = generateCurve(rawLoss, base.recover);
+  const adjCurve = generateCurve(adjLoss, base.recover * 0.6);
+  const curveLossRaw = Math.round((100 - Math.min(...rawCurve)) * 10) / 10;
+  const curveLossAdj = Math.round((100 - Math.min(...adjCurve)) * 10) / 10;
+  const topLosers = [...(sim.per_holding || [])]
+    .sort((a, b) => a.impact_pct - b.impact_pct)
+    .slice(0, 3)
+    .map((h) => ({
+      id: h.id,
+      name: h.name,
+      ticker: h.ticker,
+      sector: h.sector,
+      weight: h.weight,
+      impact_pct: h.impact_pct,
+    }));
+
+  return {
+    crisis: base.crisis,
+    label: base.label,
+    span: base.span,
+    raw: rawLoss,
+    adj: adjLoss,
+    loss_raw: curveLossRaw,
+    loss_adj: curveLossAdj,
+    predicted_loss: Math.max(0, Math.round((curveLossRaw - base.miss) * 10) / 10),
+    recover: base.recover,
+    miss: base.miss,
+    confidence: sim.confidence || base.confidence,
+    portfolio_customized: true,
+    benchmark_raw: base.raw,
+    benchmark_adj: base.adj,
+    raw_curve: rawCurve,
+    adj_curve: adjCurve,
+    top_losers: topLosers,
+    mitigation_summary: sim.fix_description,
   };
-  const mappedSector = sectorMap[lower] || sectorMap[String(actionText || '').toLowerCase()];
-  if (mappedSector) {
-    match = holdings.find((h) => String(h.sector || '').toLowerCase() === mappedSector);
-    if (match) return match;
+}
+
+function buildProfileResponse(db, saved) {
+  if (!saved) {
+    return {
+      comfort_threshold_pct: null,
+      breaking_point_pct: null,
+      reaction_style: null,
+      questions: [],
+      strategies: [],
+      portfolio_alignment: null,
+      profile_status: 'not_configured',
+      note: 'No saved risk-profile answers are available. No default answers were inferred.',
+    };
   }
-  return null;
+
+  const pData = buildPortfolioSnapshot(db);
+  const answers = JSON.parse(saved.answers_json || '[]');
+  const horizonAns = answers.find((a) => a.key === 'horizon')?.answer || '';
+  const cashPct =
+    pData.portfolio_value > 0
+      ? Math.round((pData.cash_balance / pData.portfolio_value) * 1000) / 10
+      : 0;
+  const topHolding = [...pData.holdings].sort((a, b) => b.weight - a.weight)[0];
+
+  const strategies = [];
+  if (topHolding && topHolding.weight >= 30) {
+    strategies.push({
+      title: 'Cap single-name concentration',
+      detail: `${topHolding.name} represents ${topHolding.weight}% of total assets. Setting a 25% cap lowers idiosyncratic drawdown toward your ${saved.comfort_threshold_pct}% comfort threshold.`,
+      priority: 'high',
+    });
+  }
+  if (cashPct < 10 && saved.comfort_threshold_pct >= -12) {
+    strategies.push({
+      title: 'Maintain a 10–15% defensive cash buffer',
+      detail: `Cash is currently ${cashPct}% of your portfolio. A 10%+ liquidity reserve reduces forced selling at your ${saved.breaking_point_pct}% breaking point.`,
+      priority: 'medium',
+    });
+  }
+  if (horizonAns === 'Within 1 year') {
+    strategies.push({
+      title: 'Short-horizon drawdown protection',
+      detail:
+        'With capital needed within 1 year, prioritize low-beta defensive sleeves (Pharma, FMCG, or short-duration cash) and set pre-committed stop-loss review rules.',
+      priority: 'high',
+    });
+  } else {
+    strategies.push({
+      title: 'Pre-committed rebalancing rule',
+      detail: `Your stated reaction style is "${saved.reaction_style}". Define automated limit-trim rules before drawdowns cross ${saved.comfort_threshold_pct}%.`,
+      priority: 'normal',
+    });
+  }
+  strategies.push({
+    title: 'Run multi-factor stress checks quarterly',
+    detail: `Stress-test against oil, rate, and volatility shocks whenever portfolio weights shift to verify expected moves stay above ${saved.breaking_point_pct}%.`,
+    priority: 'normal',
+  });
+
+  const latestSim = (db.runs || []).find(
+    (r) => r.record_type !== 'assistant_analysis' && r.expected_move_pct != null
+  );
+  let portfolioAlignment = null;
+  if (latestSim) {
+    const move = Number(latestSim.expected_move_pct);
+    const breachesBreaking = move <= Number(saved.breaking_point_pct);
+    const breachesComfort = move <= Number(saved.comfort_threshold_pct);
+    portfolioAlignment = {
+      run_id: latestSim.id,
+      scenario_name: latestSim.scenario_name,
+      expected_move_pct: move,
+      breaches_comfort: breachesComfort,
+      breaches_breaking_point: breachesBreaking,
+      status: breachesBreaking
+        ? 'breaches_breaking_point'
+        : breachesComfort
+        ? 'breaches_comfort'
+        : 'within_comfort',
+      note: breachesBreaking
+        ? `Latest simulation (${latestSim.scenario_name}: ${move}%) breaches your breaking point (${saved.breaking_point_pct}%).`
+        : breachesComfort
+        ? `Latest simulation (${latestSim.scenario_name}: ${move}%) exceeds your comfort threshold (${saved.comfort_threshold_pct}%).`
+        : `Latest simulation (${latestSim.scenario_name}: ${move}%) sits within your comfort threshold (${saved.comfort_threshold_pct}%).`,
+    };
+  }
+
+  return {
+    comfort_threshold_pct: saved.comfort_threshold_pct,
+    breaking_point_pct: saved.breaking_point_pct,
+    reaction_style: saved.reaction_style,
+    questions: answers,
+    strategies,
+    portfolio_alignment: portfolioAlignment,
+    profile_status: 'configured',
+  };
+}
+
+function computeAdvisorStats(db) {
+  const logs = Array.isArray(db?.agent_logs) ? db.agent_logs : [];
+  const totalRuns = Math.max(1, (db?.runs || []).length);
+  const countBy = (agentName) =>
+    logs.filter((l) => String(l.agent || '').toLowerCase() === agentName.toLowerCase()).length;
+  const bullBoost = Math.min(18, countBy('Bull'));
+  const bearBoost = Math.min(18, countBy('Bear'));
+  const auditBoost = Math.min(18, countBy('Risk Auditor'));
+  const hasHistory = totalRuns > 0 && logs.length > 0;
+  return [
+    { agent: 'bull', name: 'Bull', v: hasHistory ? Math.min(82, 52 + bullBoost) : 54 },
+    { agent: 'bear', name: 'Bear', v: hasHistory ? Math.min(86, 61 + bearBoost) : 63 },
+    { agent: 'audit', name: 'Risk Auditor', v: hasHistory ? Math.min(92, 69 + auditBoost) : 71 },
+  ];
+}
+
+function parseShocksJson(raw) {
+  try {
+    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw || {};
+    if (Array.isArray(parsed.shocks)) {
+      // Convert stored normalized shocks { factor, value } back to { factor, change_pct/change_bps }
+      return parsed.shocks.map((s) => {
+        if (s.change_pct !== undefined || s.change_bps !== undefined) return s;
+        if (s.factor === 'policy_rate') return { factor: s.factor, change_bps: num(s.value, 0) };
+        return { factor: s.factor, change_pct: num(s.value, 0) };
+      });
+    }
+    if (parsed.factor) {
+      const val = parseFloat(String(parsed.shock || '0'));
+      if (parsed.factor === 'policy_rate') return [{ factor: 'policy_rate', change_bps: val }];
+      return [{ factor: parsed.factor, change_pct: val }];
+    }
+  } catch {}
+  return [];
 }
 
 async function handle(req, ctx) {
@@ -392,28 +493,65 @@ async function handle(req, ctx) {
       const parsed = await parseScenarioWithLlama(body.text);
       return parsed
         ? json(parsed)
-        : err("I couldn't identify a supported shock. Try 'oil prices rise 20%' or 'interest rates rise 100 bps'.", 422);
+        : err(
+            "I couldn't identify a supported shock. Try 'oil prices rise 20%' or 'interest rates rise 100 bps'.",
+            422
+          );
     }
 
     if (p === '/debate') {
       const db = readStore();
+      const pData = buildPortfolioSnapshot(db);
       const runId = body.run_id || body.runId || url.searchParams.get('run_id');
-      let run = db.runs.find((r) => r.id === runId) || db.runs[0];
+      const shockParam = body.shock || url.searchParams.get('shock');
+      let run = runId
+        ? db.runs.find((r) => r.id === runId)
+        : null;
+
+      if (!run && shockParam && SHOCK_PRESETS[shockParam]) {
+        const preset = SHOCK_PRESETS[shockParam];
+        if (pData.holdings.length > 0) {
+          const sim = runQuantSimulation(pData, preset);
+          mutateStore((draft) => {
+            draft.runs.unshift({
+              id: sim.run_id,
+              scenario_name: sim.scenario_name,
+              shocks_json: JSON.stringify({ shocks: sim.shocks, horizon_days: sim.horizon_days }),
+              horizon_days: sim.horizon_days,
+              expected_move_pct: sim.expected_move_pct,
+              after_fix_pct: sim.after_fix_pct,
+              p05: sim.p05,
+              p95: sim.p95,
+              cvar95: sim.cvar95,
+              survival_score: sim.survival_score,
+              confidence: sim.confidence,
+              hidden_risk: sim.hidden_risk,
+              fix_description: sim.fix_description,
+              model_version: 'quant-factor-sensitivity-v1',
+              methodology: 'Sector factor sensitivity stress engine',
+              per_holding_json: JSON.stringify(sim.per_holding),
+              risk_contribution_json: JSON.stringify(sim.risk_contribution),
+              created_at: sim.created_at,
+            });
+          });
+          run = sim;
+        }
+      }
 
       if (!run) {
-        const pData = portfolio(db);
-        const sim = runQuantSimulation(pData, {
-          scenario_name: 'Oil +25% and rates +100 bps',
-          shocks: [
-            { factor: 'oil_price', change_pct: 25 },
-            { factor: 'policy_rate', change_bps: 100 },
-          ],
-        });
+        run = db.runs.find(
+          (r) => r.record_type !== 'assistant_analysis' && r.expected_move_pct != null
+        ) || db.runs[0];
+      }
+
+      if (!run && pData.holdings.length > 0) {
+        const sim = runQuantSimulation(pData, SHOCK_PRESETS.oil);
         mutateStore((draft) => {
           draft.runs.unshift({
             id: sim.run_id,
             scenario_name: sim.scenario_name,
             shocks_json: JSON.stringify({ shocks: sim.shocks, horizon_days: sim.horizon_days }),
+            horizon_days: sim.horizon_days,
             expected_move_pct: sim.expected_move_pct,
             after_fix_pct: sim.after_fix_pct,
             p05: sim.p05,
@@ -433,40 +571,60 @@ async function handle(req, ctx) {
         run = sim;
       }
 
-      const simData = {
-        scenario_name: run.scenario_name,
-        expected_move_pct: run.expected_move_pct,
-        p05: run.p05,
-        p95: run.p95,
-        per_holding:
-          typeof run.per_holding_json === 'string'
-            ? JSON.parse(run.per_holding_json)
-            : run.per_holding || [],
-        risk_contribution:
-          typeof run.risk_contribution_json === 'string'
-            ? JSON.parse(run.risk_contribution_json)
-            : run.risk_contribution || [],
-      };
+      const simData = run
+        ? {
+            scenario_name: run.scenario_name,
+            expected_move_pct: run.expected_move_pct ?? 0,
+            p05: run.p05 ?? 0,
+            p95: run.p95 ?? 0,
+            per_holding:
+              typeof run.per_holding_json === 'string'
+                ? JSON.parse(run.per_holding_json)
+                : run.per_holding || [],
+            risk_contribution:
+              typeof run.risk_contribution_json === 'string'
+                ? JSON.parse(run.risk_contribution_json)
+                : run.risk_contribution || [],
+          }
+        : {
+            scenario_name: 'No holdings yet',
+            expected_move_pct: 0,
+            p05: 0,
+            p95: 0,
+            per_holding: [],
+            risk_contribution: [],
+          };
 
       const includeRebuttal = Boolean(
         body.include_rebuttal ?? body.includeRebuttal ?? url.searchParams.get('rebuttal') === 'true'
       );
-      const debatePayload = await generateAdversarialDebate(simData, { includeRebuttal });
-
-      mutateStore((draft) => {
-        (debatePayload.messages || []).forEach((m) => {
-          draft.agent_logs.push({
-            id: Date.now() + Math.random(),
-            run_id: run.id,
-            agent: m.name,
-            response: m.text,
-            confidence: m.conf,
-            created_at: now(),
-          });
-        });
+      const debatePayload = await generateAdversarialDebate(simData, {
+        includeRebuttal,
+        portfolioData: pData,
+        advisorStats: computeAdvisorStats(db),
       });
 
-      return json({ run_id: run.id, ...debatePayload });
+      const activeRunId = run?.id || run?.run_id || null;
+      if (activeRunId && Array.isArray(debatePayload.messages) && debatePayload.messages.length) {
+        mutateStore((draft) => {
+          const debateAgentNames = new Set(['Bull', 'Bear', 'Risk Auditor']);
+          draft.agent_logs = (draft.agent_logs || []).filter(
+            (l) => !(l.run_id === activeRunId && debateAgentNames.has(l.agent))
+          );
+          debatePayload.messages.forEach((m) => {
+            draft.agent_logs.push({
+              id: Date.now() + Math.random(),
+              run_id: activeRunId,
+              agent: m.name,
+              response: m.text,
+              confidence: m.conf,
+              created_at: now(),
+            });
+          });
+        });
+      }
+
+      return json({ run_id: activeRunId, ...debatePayload });
     }
 
     if (p === '/portfolio/refresh' && method === 'POST') {
@@ -476,31 +634,39 @@ async function handle(req, ctx) {
         return json({
           success: true,
           updated_count: 0,
+          failed_tickers: [],
+          eligible_pending_orders: 0,
           message: 'No holdings in portfolio to refresh.',
           price_status: 'manual_or_imported',
+          portfolio: buildPortfolioSnapshot(db),
         });
       }
 
       const quoteEntries = await Promise.all(
         targetHoldings.map(async (h) => {
           const quote = await fetchYahooQuoteForTicker(h.ticker || h.name);
-          return [h.id, quote];
+          return [h, quote];
         })
       );
-      const quoteMap = new Map(quoteEntries.filter(([, q]) => q !== null));
+      const quoteMap = new Map(quoteEntries.filter(([, q]) => q !== null).map(([h, q]) => [h.id, q]));
+      const failedTickers = quoteEntries
+        .filter(([, q]) => q === null)
+        .map(([h]) => h.ticker || h.name);
 
       if (quoteMap.size === 0) {
         return json({
           success: true,
           updated_count: 0,
+          failed_tickers: failedTickers,
+          eligible_pending_orders: 0,
           message:
             'Market quote service did not return live updates for current tickers; stored prices were retained.',
           price_status: 'manual_or_imported',
-          portfolio: portfolio(db),
+          portfolio: buildPortfolioSnapshot(db),
         });
       }
 
-      const updatedPortfolio = mutateStore((draft) => {
+      const result = mutateStore((draft) => {
         const ts = now();
         for (const h of draft.holdings) {
           if (h.portfolio_id !== 'default') continue;
@@ -518,87 +684,138 @@ async function handle(req, ctx) {
           acct.price_as_of = ts;
           acct.updated_at = ts;
         }
-        return portfolio(draft);
+        const eligiblePending = (draft.paper_trades || []).filter((o) => {
+          if (o.status !== 'PENDING') return false;
+          const h = draft.holdings.find((item) => item.id === o.holding_id);
+          const price = num(h?.current_price);
+          if (!h || price <= 0) return false;
+          return o.side === 'buy' ? price <= num(o.limit_price) : price >= num(o.limit_price);
+        }).length;
+        return { portfolio: buildPortfolioSnapshot(draft), eligiblePending };
       });
 
       return json({
         success: true,
         updated_count: quoteMap.size,
-        message: `Refreshed market prices for ${quoteMap.size} of ${targetHoldings.length} holding(s).`,
+        failed_tickers: failedTickers,
+        eligible_pending_orders: result.eligiblePending,
+        message: `Refreshed market prices for ${quoteMap.size} of ${targetHoldings.length} holding(s).${
+          result.eligiblePending
+            ? ` ${result.eligiblePending} pending limit order(s) are now eligible.`
+            : ''
+        }`,
         price_status: 'live_yahoo_finance',
-        portfolio: updatedPortfolio,
+        portfolio: result.portfolio,
       });
     }
 
     // -------------------------------------------------------------
-    // Read-Only Endpoints (uses readStore() — zero disk writes on GET)
+    // Read-Only Endpoints (uses readStore() — zero disk writes)
     // -------------------------------------------------------------
-    if (method === 'GET' || (p === '/propagate' && method === 'POST') || (p === '/voice/intent' && method === 'POST')) {
+    if (
+      method === 'GET' ||
+      (p === '/propagate' && method === 'POST') ||
+      (p === '/voice/intent' && method === 'POST') ||
+      (p === '/simulate' && method === 'POST' && body.commit === false)
+    ) {
       const db = readStore();
 
       if (p === '/health' && method === 'GET') {
         return json({
           status: 'healthy',
           service: 'Crisis Twin Next.js API',
-          version: '1.1.0',
+          version: '1.2.0',
           environment: process.env.NODE_ENV || 'development',
+          store_stats: {
+            holdings: (db.holdings || []).length,
+            runs: (db.runs || []).length,
+            paper_trades: (db.paper_trades || []).length,
+            drill_results: (db.drill_results || []).length,
+          },
         });
       }
 
       if (p === '/portfolio' && method === 'GET') {
-        return json(portfolio(db));
+        return json(buildPortfolioSnapshot(db));
       }
 
       if (p === '/paper/orders' && method === 'GET') {
-        let orders = [...db.paper_trades];
+        let orders = [...(db.paper_trades || [])];
         const status = url.searchParams.get('status');
         if (status) orders = orders.filter((o) => o.status === status.toUpperCase());
-        return json(orders);
+        const holdingsMap = new Map((db.holdings || []).map((h) => [h.id, h]));
+        const enriched = orders.map((o) => {
+          const h = holdingsMap.get(o.holding_id);
+          const currentMarketPrice =
+            h && Number.isFinite(Number(h.current_price)) && Number(h.current_price) > 0
+              ? Number(h.current_price)
+              : num(o.market_price, null);
+          const eligibleNow =
+            o.status === 'PENDING' &&
+            currentMarketPrice !== null &&
+            (o.side === 'buy'
+              ? currentMarketPrice <= num(o.limit_price)
+              : currentMarketPrice >= num(o.limit_price));
+          return {
+            ...o,
+            market_price: currentMarketPrice,
+            eligible_now: eligibleNow,
+          };
+        });
+        return json(enriched);
       }
 
       if (p === '/propagate') {
+        const runId = body.run_id || url.searchParams.get('run_id');
         const shockId = body.shock_id || url.searchParams.get('shock_id') || 'oil';
-        const pData = portfolio(db);
+        const pData = buildPortfolioSnapshot(db);
+
+        if (runId) {
+          const savedRun = (db.runs || []).find((r) => r.id === runId);
+          if (savedRun) {
+            const parsedShocks = parseShocksJson(savedRun.shocks_json);
+            if (parsedShocks.length > 0) {
+              return json({
+                ...runPropagationForShocks(
+                  savedRun.scenario_name || 'Saved Simulation',
+                  parsedShocks,
+                  pData.holdings,
+                  savedRun.horizon_days || 10
+                ),
+                run_id: savedRun.id,
+              });
+            }
+          }
+        }
+
         const propagationResult = runPropagation(shockId, pData.holdings);
         return json(propagationResult);
       }
 
+      if (p === '/replay' && method === 'GET') {
+        const pData = buildPortfolioSnapshot(db);
+        const crises = ['2008', '2020', '2022', 'oil'].map((cid) =>
+          buildReplayForCrisis(cid, pData)
+        );
+        return json({
+          crises,
+          portfolio_customized: pData.holdings.length > 0,
+        });
+      }
+
       let m = p.match(/^\/replay\/([^/]+)$/);
       if (m && method === 'GET') {
-        const cid = m[1];
-        const base = HISTORICAL_CRISES[cid] || HISTORICAL_CRISES['2020'];
-        const pData = portfolio(db);
-        if (pData.holdings.length > 0) {
-          const sim = runQuantSimulation(pData, {
-            scenario_name: base.label,
-            shocks: base.shocks,
-            horizon_days: base.horizon_days,
-          });
-          const rawLoss = Math.max(4, Math.round(Math.abs(sim.p05) * 1.35 * 10) / 10);
-          const adjLoss = Math.max(
-            2,
-            Math.round(Math.abs(sim.after_fix_pct ?? sim.expected_move_pct * 0.65) * 1.15 * 10) / 10
-          );
-          return json({
-            crisis: base.crisis,
-            label: base.label,
-            span: base.span,
-            raw: rawLoss,
-            adj: Math.min(rawLoss - 1.5, adjLoss),
-            recover: base.recover,
-            miss: base.miss,
-            confidence: sim.confidence || base.confidence,
-            portfolio_customized: true,
-            benchmark_raw: base.raw,
-            benchmark_adj: base.adj,
-          });
-        }
-        return json({ ...base, portfolio_customized: false });
+        const cid = decodeURIComponent(m[1]);
+        const pData = buildPortfolioSnapshot(db);
+        return json(buildReplayForCrisis(cid, pData));
       }
 
       if (p === '/why' && method === 'GET') {
-        const pData = portfolio(db);
-        const latestRun = db.runs[0] ? asAudit(db, db.runs[0]) : null;
+        const pData = buildPortfolioSnapshot(db);
+        const latestSimRow = (db.runs || []).find(
+          (r) => r.record_type !== 'assistant_analysis' && r.expected_move_pct != null
+        );
+        const latestRun = latestSimRow ? asAudit(db, latestSimRow) : null;
         const holdingDrivers = pData.holdings
           .map((h) => ({
             id: h.id,
@@ -609,18 +826,61 @@ async function handle(req, ctx) {
             day_change_pct: h.day_change_pct,
             unrealized_pnl: h.unrealized_pnl,
             return_pct: h.return_pct,
+            value: h.value,
             contribution_pct: Math.round(((h.weight || 0) * (h.day_change_pct || 0)) / 10) / 10,
           }))
           .sort((a, b) => Math.abs(b.contribution_pct) - Math.abs(a.contribution_pct));
 
+        const sectorMap = new Map();
+        for (const h of holdingDrivers) {
+          const prev = sectorMap.get(h.sector) || {
+            sector: h.sector,
+            weight_pct: 0,
+            contribution_pct: 0,
+            unrealized_pnl: 0,
+          };
+          prev.weight_pct = Math.round((prev.weight_pct + (h.weight_pct || 0)) * 100) / 100;
+          prev.contribution_pct =
+            Math.round((prev.contribution_pct + (h.contribution_pct || 0)) * 10) / 10;
+          prev.unrealized_pnl =
+            Math.round((prev.unrealized_pnl + (h.unrealized_pnl || 0)) * 100) / 100;
+          sectorMap.set(h.sector, prev);
+        }
+        const portfolioDayMovePct =
+          Math.round(
+            holdingDrivers.reduce((s, h) => s + ((h.weight_pct || 0) * (h.day_change_pct || 0)) / 100, 0) *
+              100
+          ) / 100;
+
         return json({
           date: url.searchParams.get('date') || new Date().toISOString().slice(0, 10),
+          portfolio_value: pData.portfolio_value,
+          portfolio_day_move_pct: portfolioDayMovePct,
+          total_unrealized_pnl: pData.unrealized_pnl,
+          return_pct: pData.return_pct,
+          price_status: pData.price_status,
+          price_as_of: pData.price_as_of,
           drivers: holdingDrivers,
+          sector_attribution: [...sectorMap.values()].sort(
+            (a, b) => Math.abs(b.weight_pct) - Math.abs(a.weight_pct)
+          ),
           latest_simulation: latestRun,
           message: holdingDrivers.length
             ? 'Attribution computed from stored holdings and latest stress simulation.'
             : 'No holdings or simulation runs saved yet.',
         });
+      }
+
+      if (p === '/simulate' && method === 'POST' && body.commit === false) {
+        const pData = buildPortfolioSnapshot(db);
+        if (!pData.holdings.length) return err('A portfolio with holdings is required.', 422);
+        const shockObj = body.shock_object || body;
+        const riskProfile = (db.profiles || []).find((x) => x.user_id === 'user_default');
+        const run = runQuantSimulation(pData, shockObj, {
+          adjustments: body.adjustments,
+          riskProfile,
+        });
+        return run ? json({ ...run, committed: false }) : err('Failed to run simulation.', 422);
       }
 
       if (p === '/voice/intent' && method === 'POST') {
@@ -635,60 +895,85 @@ async function handle(req, ctx) {
       }
 
       if (p === '/profile' && method === 'GET') {
-        const saved = db.profiles.find((x) => x.user_id === 'user_default');
-        if (saved) {
-          return json({
-            comfort_threshold_pct: saved.comfort_threshold_pct,
-            breaking_point_pct: saved.breaking_point_pct,
-            reaction_style: saved.reaction_style,
-            questions: JSON.parse(saved.answers_json || '[]'),
-            strategies: [],
-          });
-        }
-        return json({
-          comfort_threshold_pct: null,
-          breaking_point_pct: null,
-          reaction_style: null,
-          questions: [],
-          strategies: [],
-          profile_status: 'not_configured',
-          note: 'No saved risk-profile answers are available. No default answers were inferred.',
-        });
+        const saved = (db.profiles || []).find((x) => x.user_id === 'user_default');
+        return json(buildProfileResponse(db, saved));
       }
 
       if (p.startsWith('/report/') && method === 'GET') {
         const id = decodeURIComponent(p.split('/')[2]);
-        const r = db.runs.find((x) => x.id === id) || db.runs[0];
+        const r = (db.runs || []).find((x) => x.id === id) || (db.runs || [])[0];
         if (!r) return err('No simulation runs found.', 404);
         const derived = deriveRunMitigation(r);
+        const savedProfile = (db.profiles || []).find((x) => x.user_id === 'user_default');
+        let profileAlignment = null;
+        if (savedProfile && r.expected_move_pct != null) {
+          const move = Number(r.expected_move_pct);
+          profileAlignment = {
+            comfort_threshold_pct: savedProfile.comfort_threshold_pct,
+            breaking_point_pct: savedProfile.breaking_point_pct,
+            breaches_comfort: move <= Number(savedProfile.comfort_threshold_pct),
+            breaches_breaking_point: move <= Number(savedProfile.breaking_point_pct),
+          };
+        }
         return json({
           run_id: r.id,
           scenario_name: r.scenario_name,
+          record_type: r.record_type || 'simulation',
           survival_score: r.survival_score,
           expected_move_pct: r.expected_move_pct,
           likely_range: [r.p05, r.p95],
+          cvar95: r.cvar95 ?? null,
+          horizon_days: r.horizon_days ?? null,
           after_fix_pct: derived.after_fix_pct,
           after_fix_status: derived.after_fix_pct !== null ? 'simulated' : 'not_simulated',
           confidence: String(r.confidence || 'medium').replace(/^./, (c) => c.toUpperCase()),
           hidden_risk: derived.hidden_risk,
           fix_description: derived.fix_description,
+          original_question: r.original_question || null,
+          per_holding: derived.per_holding,
+          shocks: r.shocks_json,
+          profile_alignment: profileAlignment,
+          advisor_logs: (db.agent_logs || [])
+            .filter((l) => l.run_id === r.id)
+            .map((l) => ({ agent: l.agent, text: l.response, confidence: l.confidence })),
           timestamp: r.created_at,
         });
       }
 
       if (p === '/audit/runs' && method === 'GET') {
-        let runs = [...db.runs];
+        let runs = [...(db.runs || [])];
         const confidence = url.searchParams.get('confidence');
         const model = url.searchParams.get('model');
+        const recordType = url.searchParams.get('record_type');
         const limit = Math.max(1, Math.min(100, num(url.searchParams.get('limit'), 20)));
         if (confidence) runs = runs.filter((r) => r.confidence === confidence.toLowerCase());
         if (model) runs = runs.filter((r) => r.model_version === model);
+        if (recordType) runs = runs.filter((r) => (r.record_type || 'simulation') === recordType);
         return json({ runs: runs.slice(0, limit).map((r) => asAudit(db, r)), total: runs.length });
+      }
+
+      if (p === '/audit/activity' && method === 'GET') {
+        const runs = (db.runs || []).slice(0, 50).map((r) => asAudit(db, r));
+        const paperTrades = (db.paper_trades || []).slice(0, 100);
+        const drillResults = (db.drill_results || []).slice(0, 50);
+        const assistantLogs = (db.assistant_logs || []).slice(-50).reverse();
+        return json({
+          runs,
+          paper_trades: paperTrades,
+          drill_results: drillResults,
+          assistant_logs: assistantLogs,
+          counts: {
+            runs: (db.runs || []).length,
+            paper_trades: (db.paper_trades || []).length,
+            drill_results: (db.drill_results || []).length,
+            assistant_logs: (db.assistant_logs || []).length,
+          },
+        });
       }
 
       m = p.match(/^\/audit\/runs\/([^/]+)$/);
       if (m && method === 'GET') {
-        const r = db.runs.find((x) => x.id === decodeURIComponent(m[1]));
+        const r = (db.runs || []).find((x) => x.id === decodeURIComponent(m[1]));
         return r ? json(asAudit(db, r)) : err(`Run '${m[1]}' not found.`, 404);
       }
     }
@@ -697,6 +982,37 @@ async function handle(req, ctx) {
     // State-Mutating Endpoints (uses mutateStore() for atomic writes)
     // -------------------------------------------------------------
     return mutateStore((db) => {
+      if ((p === '/portfolio/cash' || p === '/portfolio') && method === 'PATCH') {
+        const account = db.portfolios.find((x) => x.id === 'default');
+        if (!account) return err('Default portfolio account not found.', 404);
+        const currentCash = num(account.cash_balance, 0);
+        let nextCash = currentCash;
+        if (body.cash_balance !== undefined) {
+          nextCash = num(body.cash_balance, -1);
+        } else if (body.delta !== undefined) {
+          nextCash = currentCash + num(body.delta, 0);
+        } else {
+          return err('Provide cash_balance or delta.', 400);
+        }
+        if (!Number.isFinite(nextCash) || nextCash < 0) {
+          return err('Cash balance cannot be negative.', 400);
+        }
+        const reservedCash = (db.paper_trades || [])
+          .filter((x) => x.portfolio_id === 'default' && x.status === 'PENDING' && x.side === 'buy')
+          .reduce((s, x) => s + num(x.total_val), 0);
+        if (nextCash < reservedCash) {
+          return err(
+            `Cash balance cannot be set below ₹${Math.round(reservedCash).toLocaleString(
+              'en-IN'
+            )} reserved for pending buy orders.`,
+            409
+          );
+        }
+        account.cash_balance = Math.round(nextCash * 100) / 100;
+        account.updated_at = now();
+        return json({ success: true, portfolio: buildPortfolioSnapshot(db) });
+      }
+
       if (p === '/portfolio/import' && method === 'POST') {
         const items = Array.isArray(body.holdings) ? body.holdings.slice(0, 100) : [];
         const cashBalance = num(body.cash_balance, 0);
@@ -719,7 +1035,7 @@ async function handle(req, ctx) {
             continue;
           }
           const ticker = String(item?.ticker || '').trim().toUpperCase().slice(0, 24);
-          const sector = String(item?.sector || 'other').toLowerCase().slice(0, 32);
+          const sector = normalizeSector(item?.sector);
           valid.push({
             id: `holding-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
             portfolio_id: 'default',
@@ -747,6 +1063,8 @@ async function handle(req, ctx) {
           account.cash_balance = cashBalance;
           account.name = 'My Portfolio';
           account.price_status = 'manual_or_imported';
+          account.price_source = 'manual_or_imported';
+          account.price_as_of = null;
           account.updated_at = now();
         } else {
           db.portfolios.push({
@@ -759,7 +1077,11 @@ async function handle(req, ctx) {
           });
         }
         db.paper_trades = db.paper_trades.filter((t) => t.portfolio_id !== 'default');
-        return json({ success: true, holdings_count: valid.length, portfolio: portfolio(db) });
+        return json({
+          success: true,
+          holdings_count: valid.length,
+          portfolio: buildPortfolioSnapshot(db),
+        });
       }
 
       if (p === '/portfolio/holdings' && method === 'POST') {
@@ -784,7 +1106,7 @@ async function handle(req, ctx) {
         const ticker =
           String(body?.ticker || '').trim().toUpperCase().slice(0, 24) ||
           name.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12);
-        const sector = String(body?.sector || 'other').toLowerCase().slice(0, 32);
+        const sector = normalizeSector(body?.sector);
         const created = {
           id: `holding-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
           portfolio_id: 'default',
@@ -803,7 +1125,7 @@ async function handle(req, ctx) {
           updated_at: now(),
         };
         db.holdings.push(created);
-        return json({ success: true, holding: created, portfolio: portfolio(db) });
+        return json({ success: true, holding: created, portfolio: buildPortfolioSnapshot(db) });
       }
 
       let m = p.match(/^\/portfolio\/holdings\/([^/]+)$/);
@@ -831,9 +1153,7 @@ async function handle(req, ctx) {
             400
           );
         }
-        const sector = String(body?.sector ?? existing.sector ?? 'other')
-          .toLowerCase()
-          .slice(0, 32);
+        const sector = normalizeSector(body?.sector ?? existing.sector);
         existing.name = name;
         existing.ticker =
           String(body?.ticker ?? existing.ticker ?? '')
@@ -849,7 +1169,7 @@ async function handle(req, ctx) {
           : existing.purchase_date || null;
         existing.beta = resolveBeta(sector, body?.beta ?? existing.beta);
         existing.updated_at = now();
-        return json({ success: true, holding: existing, portfolio: portfolio(db) });
+        return json({ success: true, holding: existing, portfolio: buildPortfolioSnapshot(db) });
       }
 
       if (m && method === 'DELETE') {
@@ -862,7 +1182,7 @@ async function handle(req, ctx) {
         db.paper_trades = db.paper_trades.filter(
           (t) => !(t.holding_id === targetId && t.status === 'PENDING')
         );
-        return json({ success: true, portfolio: portfolio(db) });
+        return json({ success: true, portfolio: buildPortfolioSnapshot(db) });
       }
 
       if (p === '/paper/trade' && method === 'POST') {
@@ -893,7 +1213,6 @@ async function handle(req, ctx) {
           .reduce((s, x) => s + num(x.quantity), 0);
         const availableShares = Math.max(0, num(h.quantity) - reservedShares);
 
-        // If trade originated from a fuzzy Debate Room quick-action, clamp sell quantity to available shares
         if (h.id !== body.holding_id && side === 'sell' && availableShares > 0 && qty > availableShares) {
           qty = Math.max(1, Math.floor(availableShares * 0.25));
         }
@@ -911,7 +1230,9 @@ async function handle(req, ctx) {
 
         if (side === 'buy' && availableCash < executionTotal) {
           return err(
-            `Insufficient available cash (₹${Math.round(availableCash).toLocaleString('en-IN')} available after pending orders).`,
+            `Insufficient available cash (₹${Math.round(availableCash).toLocaleString(
+              'en-IN'
+            )} available after pending orders).`,
             409
           );
         }
@@ -923,7 +1244,7 @@ async function handle(req, ctx) {
         }
 
         const order = {
-          id: `order-${Date.now()}`,
+          id: `order-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           portfolio_id: 'default',
           holding_id: h.id,
           holding_name: h.name,
@@ -968,16 +1289,21 @@ async function handle(req, ctx) {
           executed_price: order.executed_price,
           price: order.price,
           message: executes ? 'Paper trade executed.' : 'Limit order queued.',
+          portfolio: buildPortfolioSnapshot(db),
         });
       }
 
       m = p.match(/^\/paper\/orders\/([^/]+)\/cancel$/);
       if (m && method === 'POST') {
-        const o = db.paper_trades.find((x) => x.id === m[1]);
+        const o = db.paper_trades.find((x) => x.id === decodeURIComponent(m[1]));
         if (!o) return err('Order not found.', 404);
         if (o.status !== 'PENDING') return err('Only pending orders can be cancelled.', 409);
         o.status = 'CANCELLED';
-        return json({ success: true, message: 'Pending order cancelled.' });
+        return json({
+          success: true,
+          message: 'Pending order cancelled.',
+          portfolio: buildPortfolioSnapshot(db),
+        });
       }
 
       if (p === '/paper/orders/process' && method === 'POST') {
@@ -1010,11 +1336,17 @@ async function handle(req, ctx) {
           executedOrders.push(o);
           count++;
         }
+        // Remove sold-out holdings with no remaining pending orders
+        db.holdings = db.holdings.filter((h) => {
+          if (h.portfolio_id !== 'default' || num(h.quantity) > 0) return true;
+          return db.paper_trades.some((t) => t.status === 'PENDING' && t.holding_id === h.id);
+        });
         return json({
           success: true,
           processed_count: pendingList.length,
           executed_count: count,
           executed_orders: executedOrders,
+          portfolio: buildPortfolioSnapshot(db),
           message: `Processed pending orders; ${count} executed.`,
         });
       }
@@ -1054,14 +1386,19 @@ async function handle(req, ctx) {
               per_holding: existingPerHolding,
               risk_contribution: existingRisk,
               created_at: existing.created_at,
+              committed: true,
               idempotent_replay: true,
             });
           }
         }
-        const pData = portfolio(db);
+        const pData = buildPortfolioSnapshot(db);
         if (!pData.holdings.length) return err('A portfolio with holdings is required.', 422);
         const shockObj = body.shock_object || body;
-        const run = runQuantSimulation(pData, shockObj);
+        const riskProfile = (db.profiles || []).find((x) => x.user_id === 'user_default');
+        const run = runQuantSimulation(pData, shockObj, {
+          adjustments: body.adjustments,
+          riskProfile,
+        });
         if (!run) return err('Failed to run simulation.', 422);
 
         db.runs.unshift({
@@ -1082,12 +1419,13 @@ async function handle(req, ctx) {
           fix_description: run.fix_description,
           model_version: 'quant-factor-sensitivity-v1',
           methodology: 'Sector factor sensitivity stress engine',
+          record_type: 'simulation',
           per_holding_json: JSON.stringify(run.per_holding),
           risk_contribution_json: JSON.stringify(run.risk_contribution),
           created_at: run.created_at,
         });
 
-        return json(run);
+        return json({ ...run, committed: true });
       }
 
       if (p === '/profile' && method === 'POST') {
@@ -1117,13 +1455,7 @@ async function handle(req, ctx) {
         };
         if (row) Object.assign(row, vals);
         else db.profiles.push(vals);
-        return json({
-          comfort_threshold_pct: vals.comfort_threshold_pct,
-          breaking_point_pct: vals.breaking_point_pct,
-          reaction_style: vals.reaction_style,
-          questions: body.answers || [],
-          strategies: [],
-        });
+        return json(buildProfileResponse(db, vals));
       }
 
       if (p === '/drill/result' && method === 'POST') {
@@ -1134,9 +1466,13 @@ async function handle(req, ctx) {
         const outcome = /trim|hedge/i.test(option) ? loss * 0.75 : loss;
         const debrief =
           seconds < 15
-            ? `Decided rapidly in ${seconds}s: chosen action '${option}' mitigated loss to ${outcome.toFixed(1)}%.`
+            ? `Decided rapidly in ${seconds}s: chosen action '${option}' mitigated loss to ${outcome.toFixed(
+                1
+              )}%.`
             : seconds < 35
-            ? `Measured response in ${seconds}s at ${loss}% loss. Realized outcome was ${outcome.toFixed(1)}%.`
+            ? `Measured response in ${seconds}s at ${loss}% loss. Realized outcome was ${outcome.toFixed(
+                1
+              )}%.`
             : `Slow to act (${seconds}s), approaching panic boundary before executing '${option}'.`;
         db.drill_results.push({
           id,

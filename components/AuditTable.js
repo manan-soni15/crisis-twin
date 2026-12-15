@@ -4,7 +4,7 @@ import { useState } from "react";
 import { Tag } from "@/components/ui";
 import { Icon } from "@/components/Icons";
 
-const TONE = { High: "gain", Medium: "neutral", Low: "loss" };
+const TONE = { High: "gain", Medium: "neutral", Low: "loss", Unrated: "neutral" };
 
 export default function AuditTable({ rows, onDelete, deletingId }) {
   const [filter, setFilter] = useState("All");
@@ -13,7 +13,7 @@ export default function AuditTable({ rows, onDelete, deletingId }) {
   return (
     <div>
       <div className="mb-3 flex flex-wrap gap-2 px-5" role="group" aria-label="Filter by confidence">
-        {["All", "High", "Medium", "Low"].map((f) => (
+        {["All", "High", "Medium", "Low", "Unrated"].map((f) => (
           <button
             key={f}
             type="button"
@@ -21,7 +21,7 @@ export default function AuditTable({ rows, onDelete, deletingId }) {
             onClick={() => setFilter(f)}
             className={`rounded-full px-3.5 py-1.5 text-[0.9rem] font-semibold ${filter === f ? "bg-ink text-white" : "border border-line text-slate hover:text-ink"}`}
           >
-            {f === "All" ? "All runs" : `${f} confidence`}
+            {f === "All" ? "All runs" : f === "Unrated" ? "Unrated" : `${f} confidence`}
           </button>
         ))}
       </div>

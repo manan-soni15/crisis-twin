@@ -14,9 +14,17 @@ import {
   cancelPaperOrder,
   processPendingOrders,
   refreshPortfolioPrices,
+  updateCashBalance,
+  deleteHolding,
 } from "@/lib/api";
 
-const stress = (h) => Math.round((holdingImpact("oil", h) + holdingImpact("rates", h)) * 10) / 10;
+const stress = (h) => {
+  if (Number.isFinite(Number(h?.stress_impact_pct))) {
+    return Number(h.stress_impact_pct);
+  }
+  const fallback = holdingImpact("oil", h) + holdingImpact("rates", h);
+  return Number.isFinite(fallback) ? Math.round(fallback * 10) / 10 : 0;
+};
 
 export default function HoldingsExperience() {
   const [portfolio, setPortfolio] = useState(null);
@@ -25,7 +33,7 @@ export default function HoldingsExperience() {
   const [loading, setLoading] = useState(true);
   const [side, setSide] = useState("Buy");
   const [selectedHoldingId, setSelectedHoldingId] = useState("");
-  const [quantity, setQuantity] = useState(0);
+  const [quantity, setQuantity] = useState(1);
   const [orderType, setOrderType] = useState("Market");
   const [customLimitPrice, setCustomLimitPrice] = useState("");
   const [tradeStatus, setTradeStatus] = useState(null);
@@ -35,19 +43,45 @@ export default function HoldingsExperience() {
   const [showHistory, setShowHistory] = useState(false);
   const [showHoldingEditor, setShowHoldingEditor] = useState(false);
   const [editingHoldingId, setEditingHoldingId] = useState(null);
-  const [holdingForm, setHoldingForm] = useState({ ticker: "", name: "", sector: "other", quantity: "1", avg_buy_price: "", current_price: "", purchase_date: "" });
+  const [holdingForm, setHoldingForm] = useState({
+    ticker: "",
+    name: "",
+    sector: "other",
+    quantity: "1",
+    avg_buy_price: "",
+    current_price: "",
+    purchase_date: "",
+  });
   const [holdingSaveBusy, setHoldingSaveBusy] = useState(false);
   const [holdingSaveMessage, setHoldingSaveMessage] = useState(null);
+  const [deletingHoldingId, setDeletingHoldingId] = useState(null);
+  const [showCashEditor, setShowCashEditor] = useState(false);
+  const [cashInput, setCashInput] = useState("");
+  const [cashBusy, setCashBusy] = useState(false);
 
   function openHoldingEditor(holding = null) {
     setEditingHoldingId(holding?.id || null);
-    setHoldingForm(holding ? {
-      ticker: holding.ticker || "", name: holding.name || "", sector: holding.sector || "other",
-      quantity: String(holding.quantity ?? "1"),
-      avg_buy_price: holding.avg_buy_price == null ? "" : String(holding.avg_buy_price),
-      current_price: holding.current_price == null ? "" : String(holding.current_price),
-      purchase_date: holding.purchase_date || "",
-    } : { ticker: "", name: "", sector: "other", quantity: "1", avg_buy_price: "", current_price: "", purchase_date: "" });
+    setHoldingForm(
+      holding
+        ? {
+            ticker: holding.ticker || "",
+            name: holding.name || "",
+            sector: holding.sector || "other",
+            quantity: String(holding.quantity ?? "1"),
+            avg_buy_price: holding.avg_buy_price == null ? "" : String(holding.avg_buy_price),
+            current_price: holding.current_price == null ? "" : String(holding.current_price),
+            purchase_date: holding.purchase_date || "",
+          }
+        : {
+            ticker: "",
+            name: "",
+            sector: "other",
+            quantity: "1",
+            avg_buy_price: "",
+            current_price: "",
+            purchase_date: "",
+          }
+    );
     setHoldingSaveMessage(null);
     setShowHoldingEditor(true);
   }
@@ -57,9 +91,19 @@ export default function HoldingsExperience() {
     const quantityValue = Number(holdingForm.quantity);
     const avgValue = Number(holdingForm.avg_buy_price);
     const currentValue = Number(holdingForm.current_price);
-    if (!holdingForm.name.trim() || !Number.isFinite(quantityValue) || quantityValue <= 0 ||
-        !Number.isFinite(avgValue) || avgValue <= 0 || !Number.isFinite(currentValue) || currentValue <= 0) {
-      setHoldingSaveMessage({ type: "error", text: "Enter a company name, positive quantity, average purchase price, and current price." });
+    if (
+      !holdingForm.name.trim() ||
+      !Number.isFinite(quantityValue) ||
+      quantityValue <= 0 ||
+      !Number.isFinite(avgValue) ||
+      avgValue <= 0 ||
+      !Number.isFinite(currentValue) ||
+      currentValue <= 0
+    ) {
+      setHoldingSaveMessage({
+        type: "error",
+        text: "Enter a company name, positive quantity, average purchase price, and current price.",
+      });
       return;
     }
     setHoldingSaveBusy(true);
@@ -81,33 +125,86 @@ export default function HoldingsExperience() {
         }
       );
       const data = await response.json().catch(() => ({}));
-      if (!response.ok || data?.success === false) throw new Error(data?.message || data?.detail || "Unable to save this holding.");
+      if (!response.ok || data?.success === false) {
+        throw new Error(data?.message || data?.detail || "Unable to save this holding.");
+      }
       setShowHoldingEditor(false);
-      setHoldingSaveMessage({ type: "success", text: editingHoldingId ? "Holding updated." : "Holding added." });
+      setHoldingSaveMessage({
+        type: "success",
+        text: editingHoldingId ? "Holding updated." : "Holding added.",
+      });
       await reloadPortfolio();
     } catch (error) {
-      setHoldingSaveMessage({ type: "error", text: error.message || "Unable to save this holding." });
+      setHoldingSaveMessage({
+        type: "error",
+        text: error.message || "Unable to save this holding.",
+      });
     } finally {
       setHoldingSaveBusy(false);
     }
   }
 
+  async function handleDeleteHolding(holding) {
+    if (
+      typeof window !== "undefined" &&
+      !window.confirm(`Remove ${holding.name} from your portfolio? Pending orders for this holding will also be cleared.`)
+    ) {
+      return;
+    }
+    setDeletingHoldingId(holding.id);
+    setHoldingSaveMessage(null);
+    try {
+      const res = await deleteHolding(holding.id);
+      if (res?.success) {
+        if (selectedHoldingId === holding.id) setSelectedHoldingId("");
+        setHoldingSaveMessage({ type: "success", text: `${holding.name} removed from portfolio.` });
+        await reloadPortfolio();
+      } else {
+        setHoldingSaveMessage({ type: "error", text: res?.message || "Failed to delete holding." });
+      }
+    } finally {
+      setDeletingHoldingId(null);
+    }
+  }
+
+  async function handleSaveCash(e) {
+    e.preventDefault();
+    const val = Number(cashInput);
+    if (!Number.isFinite(val) || val < 0) {
+      setHoldingSaveMessage({ type: "error", text: "Enter a non-negative cash balance." });
+      return;
+    }
+    setCashBusy(true);
+    setHoldingSaveMessage(null);
+    try {
+      const res = await updateCashBalance({ cash_balance: val });
+      if (res?.success) {
+        setShowCashEditor(false);
+        setHoldingSaveMessage({ type: "success", text: `Cash balance updated to ${inr(val)}.` });
+        await reloadPortfolio();
+      } else {
+        setHoldingSaveMessage({ type: "error", text: res?.message || "Could not update cash balance." });
+      }
+    } finally {
+      setCashBusy(false);
+    }
+  }
 
   async function reloadPortfolio() {
     setLoading(true);
     try {
-      const [portData, ordersData] = await Promise.all([
-        getPortfolio(),
-        getPaperOrders(),
-      ]);
+      const [portData, ordersData] = await Promise.all([getPortfolio(), getPaperOrders()]);
       if (portData?.api_unavailable) {
         setPersistenceUnavailable(true);
         setPortfolio(null);
       } else if (portData) {
         setPersistenceUnavailable(false);
         setPortfolio(portData);
-        if (portData.holdings?.length > 0 && !selectedHoldingId) {
-          setSelectedHoldingId(portData.holdings[0].id);
+        if (portData.holdings?.length > 0) {
+          const stillExists = portData.holdings.some((h) => h.id === selectedHoldingId);
+          if (!selectedHoldingId || !stillExists) {
+            setSelectedHoldingId(portData.holdings[0].id);
+          }
         }
       }
       if (Array.isArray(ordersData)) {
@@ -125,8 +222,16 @@ export default function HoldingsExperience() {
     Promise.all([getPortfolio(), getPaperOrders()])
       .then(([portData, ordersData]) => {
         if (!ignore) {
-          if (portData?.api_unavailable) { setPersistenceUnavailable(true); setPortfolio(null); }
-          else if (portData) { setPersistenceUnavailable(false); setPortfolio(portData); }
+          if (portData?.api_unavailable) {
+            setPersistenceUnavailable(true);
+            setPortfolio(null);
+          } else if (portData) {
+            setPersistenceUnavailable(false);
+            setPortfolio(portData);
+            if (portData.holdings?.length > 0) {
+              setSelectedHoldingId((prev) => prev || portData.holdings[0].id);
+            }
+          }
           if (Array.isArray(ordersData)) setOrders(ordersData);
           setLoading(false);
         }
@@ -148,13 +253,39 @@ export default function HoldingsExperience() {
   const isLive = portfolio?.is_live ?? false;
 
   if (loading) {
-    return <><PageHeader title="Holdings" description="Set up your portfolio to begin." /><Panel title="Loading portfolio">Loading your saved portfolio…</Panel></>;
+    return (
+      <>
+        <PageHeader title="Holdings" description="Set up your portfolio to begin." />
+        <Panel title="Loading portfolio">Loading your saved portfolio…</Panel>
+      </>
+    );
   }
   if (persistenceUnavailable) {
-    return <><PageHeader title="Holdings" description="Saved portfolio status could not be verified." /><Panel title="Unable to load saved portfolio"><p className="text-sm text-slate">{portfolio?.error_message || "The server did not return your saved portfolio."} Your existing data has not been replaced. Check the server connection and retry.</p><div className="mt-4"><Button onClick={() => void reloadPortfolio()}>Retry loading</Button></div></Panel></>;
+    return (
+      <>
+        <PageHeader title="Holdings" description="Saved portfolio status could not be verified." />
+        <Panel title="Unable to load saved portfolio">
+          <p className="text-sm text-slate">
+            {portfolio?.error_message || "The server did not return your saved portfolio."} Your
+            existing data has not been replaced. Check the server connection and retry.
+          </p>
+          <div className="mt-4">
+            <Button onClick={() => void reloadPortfolio()}>Retry loading</Button>
+          </div>
+        </Panel>
+      </>
+    );
   }
   if (holdings.length === 0) {
-    return <><PageHeader title="Holdings" description="Your portfolio is empty until you add or import your own holdings." /><PortfolioSetup onImported={reloadPortfolio} /></>;
+    return (
+      <>
+        <PageHeader
+          title="Holdings"
+          description="Your portfolio is empty until you add or import your own holdings."
+        />
+        <PortfolioSetup onImported={reloadPortfolio} />
+      </>
+    );
   }
 
   const top3 = [...holdings].sort((a, b) => b.weight - a.weight).slice(0, 3);
@@ -163,9 +294,9 @@ export default function HoldingsExperience() {
 
   const effectivePrice =
     orderType === "Limit"
-      ? (customLimitPrice !== "" && !isNaN(parseFloat(customLimitPrice))
-          ? parseFloat(customLimitPrice)
-          : currentMarketPrice)
+      ? customLimitPrice !== "" && !isNaN(parseFloat(customLimitPrice))
+        ? parseFloat(customLimitPrice)
+        : currentMarketPrice
       : currentMarketPrice;
 
   const estTotal = quantity > 0 ? quantity * effectivePrice : 0;
@@ -179,13 +310,12 @@ export default function HoldingsExperience() {
     }
   }
 
-  // Projected execution status
   const projectedStatus = (() => {
     if (orderType === "Market") {
       return {
         label: "Immediate execution",
         tone: "gain",
-        desc: `Executes immediately at current market price (₹${inr(currentMarketPrice)}).`,
+        desc: `Executes immediately at current market price (${inr(currentMarketPrice)}).`,
       };
     }
     const lim = parseFloat(customLimitPrice) || 0;
@@ -201,30 +331,27 @@ export default function HoldingsExperience() {
         return {
           label: "Immediate execution eligible",
           tone: "gain",
-          desc: `Market (₹${inr(currentMarketPrice)}) ≤ Limit (₹${inr(lim)}). Will execute immediately upon placement.`,
-        };
-      } else {
-        return {
-          label: "Will be PENDING",
-          tone: "neutral",
-          desc: `Market (₹${inr(currentMarketPrice)}) > Limit (₹${inr(lim)}). Order will queue as PENDING and await lower price.`,
+          desc: `Market (${inr(currentMarketPrice)}) ≤ Limit (${inr(lim)}). Will execute immediately upon placement.`,
         };
       }
-    } else {
-      if (currentMarketPrice >= lim) {
-        return {
-          label: "Immediate execution eligible",
-          tone: "gain",
-          desc: `Market (₹${inr(currentMarketPrice)}) ≥ Limit (₹${inr(lim)}). Will execute immediately upon placement.`,
-        };
-      } else {
-        return {
-          label: "Will be PENDING",
-          tone: "neutral",
-          desc: `Market (₹${inr(currentMarketPrice)}) < Limit (₹${inr(lim)}). Order will queue as PENDING and await higher price.`,
-        };
-      }
+      return {
+        label: "Will be PENDING",
+        tone: "neutral",
+        desc: `Market (${inr(currentMarketPrice)}) > Limit (${inr(lim)}). Order will queue as PENDING and await lower price.`,
+      };
     }
+    if (currentMarketPrice >= lim) {
+      return {
+        label: "Immediate execution eligible",
+        tone: "gain",
+        desc: `Market (${inr(currentMarketPrice)}) ≥ Limit (${inr(lim)}). Will execute immediately upon placement.`,
+      };
+    }
+    return {
+      label: "Will be PENDING",
+      tone: "neutral",
+      desc: `Market (${inr(currentMarketPrice)}) < Limit (${inr(lim)}). Order will queue as PENDING and await higher price.`,
+    };
   })();
 
   const pendingOrders = orders.filter((o) => o.status?.toUpperCase() === "PENDING");
@@ -297,14 +424,15 @@ export default function HoldingsExperience() {
 
   async function handleTradeSubmit(e) {
     e.preventDefault();
-    if (!selectedHoldingId || quantity <= 0) return;
+    const targetId = selectedHoldingId || selectedHolding?.id;
+    if (!targetId || quantity <= 0) return;
 
     setIsSubmitting(true);
     setTradeStatus(null);
 
     try {
       const payload = {
-        holding_id: selectedHoldingId,
+        holding_id: targetId,
         side: side.toLowerCase(),
         quantity: parseInt(quantity, 10),
         order_type: orderType.toLowerCase(),
@@ -330,7 +458,7 @@ export default function HoldingsExperience() {
         } else {
           setTradeStatus({
             type: "success",
-            message: res.message || `Limit order executed at ${inr(res.executed_price || res.price)}.`,
+            message: res.message || `Order executed at ${inr(res.executed_price || res.price)}.`,
           });
         }
         await reloadPortfolio();
@@ -358,6 +486,15 @@ export default function HoldingsExperience() {
               {isLive ? "Live Market Data" : "Manual / Imported Prices"}
             </Tag>
             <Button onClick={() => openHoldingEditor()}>Add holding</Button>
+            <Button
+              variant="ghost"
+              onClick={() => {
+                setCashInput(String(cashBalance));
+                setShowCashEditor((v) => !v);
+              }}
+            >
+              Manage Cash ({inr(cashBalance)})
+            </Button>
             <Button variant="ghost" onClick={handleRefreshPrices} disabled={loading}>
               {loading ? "Refreshing..." : "Refresh Prices"}
             </Button>
@@ -366,12 +503,76 @@ export default function HoldingsExperience() {
       />
 
       {holdingSaveMessage && (
-        <div role="status" className={`mb-4 rounded-lg border p-3 text-sm ${holdingSaveMessage.type === "error" ? "border-ember/40 bg-ember-soft text-ember-deep" : "border-mint/40 bg-mint-soft text-mint-deep"}`}>
+        <div
+          role="status"
+          className={`mb-4 rounded-lg border p-3 text-sm ${
+            holdingSaveMessage.type === "error"
+              ? "border-ember/40 bg-ember-soft text-ember-deep"
+              : "border-mint/40 bg-mint-soft text-mint-deep"
+          }`}
+        >
           {holdingSaveMessage.text}
         </div>
       )}
+
+      {showCashEditor && (
+        <Panel
+          className="mb-5"
+          title="Manage paper cash balance"
+          aside={
+            <button
+              type="button"
+              className="text-sm text-slate hover:text-ink"
+              onClick={() => setShowCashEditor(false)}
+            >
+              Close
+            </button>
+          }
+        >
+          <form onSubmit={handleSaveCash} className="flex flex-wrap items-end gap-4">
+            <label className="block text-sm font-medium text-ink">
+              Cash balance (₹)
+              <input
+                type="number"
+                min={reservedCash}
+                step="any"
+                value={cashInput}
+                onChange={(e) => setCashInput(e.target.value)}
+                className="mt-1 block w-56 rounded-lg border border-line bg-white px-3 py-2 font-normal outline-none focus:border-ultra"
+                required
+              />
+            </label>
+            <Button type="submit" disabled={cashBusy}>
+              {cashBusy ? "Updating..." : "Save cash balance"}
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              onClick={() => setCashInput(String(Math.round(cashBalance + 100000)))}
+            >
+              + ₹1,00,000
+            </Button>
+            <span className="text-xs text-slate">
+              Available after pending buy orders: {inr(availableCash)}
+            </span>
+          </form>
+        </Panel>
+      )}
+
       {showHoldingEditor && (
-        <Panel title={editingHoldingId ? "Edit holding" : "Add holding"} aside={<button type="button" className="text-sm text-slate hover:text-ink" onClick={() => setShowHoldingEditor(false)}>Close</button>}>
+        <Panel
+          className="mb-5"
+          title={editingHoldingId ? "Edit holding" : "Add holding"}
+          aside={
+            <button
+              type="button"
+              className="text-sm text-slate hover:text-ink"
+              onClick={() => setShowHoldingEditor(false)}
+            >
+              Close
+            </button>
+          }
+        >
           <form onSubmit={saveHolding} className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
             {[
               ["ticker", "Ticker symbol", "e.g. RELIANCE"],
@@ -383,30 +584,49 @@ export default function HoldingsExperience() {
             ].map(([key, label, placeholder]) => (
               <label key={key} className="block text-sm font-medium text-ink">
                 {label}
-                <input name={key} value={holdingForm[key] ?? ""} onChange={(event) => setHoldingForm((current) => ({ ...current, [key]: event.target.value }))} placeholder={placeholder}
+                <input
+                  name={key}
+                  value={holdingForm[key] ?? ""}
+                  onChange={(event) =>
+                    setHoldingForm((current) => ({ ...current, [key]: event.target.value }))
+                  }
+                  placeholder={placeholder}
                   type={["quantity", "avg_buy_price", "current_price"].includes(key) ? "number" : "text"}
                   min={["quantity", "avg_buy_price", "current_price"].includes(key) ? "0.01" : undefined}
                   step={["quantity", "avg_buy_price", "current_price"].includes(key) ? "any" : undefined}
                   required={["name", "quantity", "avg_buy_price", "current_price"].includes(key)}
-                  className="mt-1 w-full rounded-lg border border-line bg-white px-3 py-2.5 font-normal outline-none focus:border-ultra" />
+                  className="mt-1 w-full rounded-lg border border-line bg-white px-3 py-2.5 font-normal outline-none focus:border-ultra"
+                />
               </label>
             ))}
-            <label className="block text-sm font-medium text-ink">Purchase date (optional)
-              <input type="date" value={holdingForm.purchase_date} onChange={(event) => setHoldingForm((current) => ({ ...current, purchase_date: event.target.value }))} className="mt-1 w-full rounded-lg border border-line bg-white px-3 py-2.5 font-normal" />
+            <label className="block text-sm font-medium text-ink">
+              Purchase date (optional)
+              <input
+                type="date"
+                value={holdingForm.purchase_date}
+                onChange={(event) =>
+                  setHoldingForm((current) => ({ ...current, purchase_date: event.target.value }))
+                }
+                className="mt-1 w-full rounded-lg border border-line bg-white px-3 py-2.5 font-normal"
+              />
             </label>
             <div className="flex items-end gap-2">
-              <Button type="submit" disabled={holdingSaveBusy}>{holdingSaveBusy ? "Saving..." : editingHoldingId ? "Save changes" : "Add holding"}</Button>
-              <Button type="button" variant="ghost" onClick={() => setShowHoldingEditor(false)}>Cancel</Button>
+              <Button type="submit" disabled={holdingSaveBusy}>
+                {holdingSaveBusy ? "Saving..." : editingHoldingId ? "Save changes" : "Add holding"}
+              </Button>
+              <Button type="button" variant="ghost" onClick={() => setShowHoldingEditor(false)}>
+                Cancel
+              </Button>
             </div>
           </form>
         </Panel>
       )}
+
       <div className="grid gap-5 lg:grid-cols-12">
         <div className="space-y-5 lg:col-span-8">
-          {/* Holdings Table */}
           <Panel bodyClass="!px-0 !pb-2 !pt-1">
             <div className="scroll-x">
-              <table className="w-full min-w-[1180px] table-fixed text-left text-[0.95rem]">
+              <table className="w-full min-w-[1220px] table-fixed text-left text-[0.95rem]">
                 <thead className="text-sm text-slate">
                   <tr className="border-b border-line">
                     <th className="w-[230px] px-5 py-3 font-medium">Holding</th>
@@ -416,7 +636,7 @@ export default function HoldingsExperience() {
                     <th className="w-[155px] px-3 py-3 text-right font-medium whitespace-nowrap">Value</th>
                     <th className="w-[100px] px-3 py-3 text-right font-medium whitespace-nowrap">Today</th>
                     <th className="w-[170px] px-4 py-3 font-medium whitespace-nowrap">Under shock</th>
-                    <th className="w-[120px] px-4 py-3 text-right font-medium">Actions</th>
+                    <th className="w-[160px] px-4 py-3 text-right font-medium">Actions</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -453,7 +673,19 @@ export default function HoldingsExperience() {
                           <div className="min-w-[130px]"><DivergingBar value={stress(h)} max={12} /></div>
                         </td>
                         <td className="px-4 py-4 text-right align-middle">
-                          <Button variant="ghost" className="!px-3 !py-1.5 text-xs" onClick={() => openHoldingEditor(h)}>Edit</Button>
+                          <div className="inline-flex items-center gap-1.5">
+                            <Button variant="ghost" className="!px-3 !py-1.5 text-xs" onClick={() => openHoldingEditor(h)}>
+                              Edit
+                            </Button>
+                            <button
+                              type="button"
+                              disabled={deletingHoldingId === h.id}
+                              onClick={() => void handleDeleteHolding(h)}
+                              className="rounded-lg border border-ember/30 px-2.5 py-1.5 text-xs font-semibold text-ember-deep hover:bg-ember-soft disabled:opacity-50"
+                            >
+                              {deletingHoldingId === h.id ? "…" : "Delete"}
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     );
@@ -463,7 +695,6 @@ export default function HoldingsExperience() {
             </div>
           </Panel>
 
-          {/* Pending Limit Orders Section */}
           <Panel
             title="Pending Limit Orders"
             aside={
@@ -523,8 +754,10 @@ export default function HoldingsExperience() {
                     {pendingOrders.map((o) => {
                       const isBuy = o.side.toLowerCase() === "buy";
                       const canExecuteNow =
-                        o.market_price != null &&
-                        (isBuy ? o.market_price <= o.limit_price : o.market_price >= o.limit_price);
+                        typeof o.eligible_now === "boolean"
+                          ? o.eligible_now
+                          : o.market_price != null &&
+                            (isBuy ? o.market_price <= o.limit_price : o.market_price >= o.limit_price);
                       return (
                         <tr key={o.id} className="border-b border-line/70 last:border-0 hover:bg-mist/30 transition-colors">
                           <td className="px-5 py-3">
@@ -573,7 +806,6 @@ export default function HoldingsExperience() {
               </div>
             )}
 
-            {/* Optional Past Orders Audit View */}
             {showHistory && pastOrders.length > 0 && (
               <div className="border-t border-line mt-2">
                 <div className="px-5 py-2 text-xs font-semibold text-slate uppercase tracking-wider bg-mist/40">
@@ -592,7 +824,7 @@ export default function HoldingsExperience() {
                       </tr>
                     </thead>
                     <tbody>
-                      {pastOrders.slice(0, 5).map((po) => (
+                      {pastOrders.slice(0, 10).map((po) => (
                         <tr key={po.id} className="border-b border-line/50 last:border-0 hover:bg-mist/20">
                           <td className="px-5 py-2 font-medium">{po.holding_name || po.ticker}</td>
                           <td className="py-2 capitalize text-slate">
@@ -641,7 +873,7 @@ export default function HoldingsExperience() {
                 <label htmlFor="sym" className="mb-1.5 block text-sm text-slate">Holding</label>
                 <select
                   id="sym"
-                  value={selectedHoldingId}
+                  value={selectedHolding?.id || ""}
                   onChange={handleHoldingSelect}
                   className="w-full rounded-lg border border-line bg-white px-3 py-2.5 text-sm font-medium focus:border-ultra focus:outline-none"
                 >
@@ -701,7 +933,6 @@ export default function HoldingsExperience() {
                 </div>
               )}
 
-              {/* Order Summary */}
               <div className="rounded-lg bg-mist/60 border border-line p-3 text-xs space-y-2">
                 <div className="flex justify-between items-center text-slate">
                   <span>Order Type</span>
@@ -740,7 +971,6 @@ export default function HoldingsExperience() {
                   <span className="font-semibold text-ink">{inr(availableCash)}</span>
                 </div>
 
-                {/* Execution status projection */}
                 <div className="border-t border-line/60 pt-1.5">
                   <div className="flex items-center justify-between mb-1">
                     <span className="text-slate">Execution Status:</span>
@@ -750,7 +980,6 @@ export default function HoldingsExperience() {
                 </div>
               </div>
 
-              {/* Trade Feedback Alert */}
               {tradeStatus && (
                 <div
                   className={`rounded-lg p-3 text-xs flex items-start gap-2.5 ${

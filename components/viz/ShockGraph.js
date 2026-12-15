@@ -42,10 +42,11 @@ export default function ShockGraph({
   sectorImpactData,
   hiddenLinksData,
   shocksData,
+  sectorsData,
 }) {
   const holdingsList = holdingsData || HOLDINGS;
   const shocksList = shocksData || SHOCKS;
-  const sectorsList = SECTORS;
+  const sectorsList = sectorsData || SECTORS;
   const impact = sectorImpactData || SECTOR_IMPACT[scenario] || SECTOR_IMPACT.oil;
   const hiddenList = hiddenLinksData || HIDDEN_LINKS;
 

@@ -44,6 +44,7 @@ function scoreLabel(score) {
 export default function CrisisDrillPage() {
   const [selectedScenario, setSelectedScenario] = useState("oil-rate");
   const [drill, setDrill] = useState(null);
+  const [history, setHistory] = useState([]);
   const [roundIndex, setRoundIndex] = useState(0);
   const [decisions, setDecisions] = useState([]);
   const [feedback, setFeedback] = useState(null);
@@ -59,21 +60,90 @@ export default function CrisisDrillPage() {
   const autoStartHandledRef = useRef(false);
 
   const event = drill?.scenario?.events?.[roundIndex] || null;
+  const calibratedLoss =
+    drill?.round_losses?.[roundIndex] !== undefined
+      ? drill.round_losses[roundIndex]
+      : event?.loss ?? -4.0;
   const progress = drill ? Math.round(((roundIndex + (completed ? 1 : 0)) / drill.scenario.events.length) * 100) : 0;
 
+  const loadHistory = useCallback(async () => {
+    try {
+      const res = await fetch("/api/drill");
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data?.history)) setHistory(data.history);
+      }
+    } catch {}
+  }, []);
+
   useEffect(() => {
-    setVoiceSupported(Boolean(window.SpeechRecognition || window.webkitSpeechRecognition));
+    const initTimer = setTimeout(() => {
+      setVoiceSupported(Boolean(window.SpeechRecognition || window.webkitSpeechRecognition));
+      void loadHistory();
+    }, 0);
     return () => {
+      clearTimeout(initTimer);
       if (timerRef.current) clearInterval(timerRef.current);
       if (recognitionRef.current) recognitionRef.current.stop();
       if (window.speechSynthesis) window.speechSynthesis.cancel();
     };
-  }, []);
+  }, [loadHistory]);
+
+  const submitTimeout = useCallback(async () => {
+    if (!drill || !event || busy || feedback || completed) return;
+    const decision = {
+      round: roundIndex + 1,
+      event_title: event.title,
+      choice_id: "timeout",
+      choice_label: "No decision submitted",
+      source: "timeout",
+      seconds_taken: 45,
+      estimated_loss_pct: calibratedLoss,
+    };
+    const isFinal = roundIndex === drill.scenario.events.length - 1;
+    try {
+      const res = await fetch("/api/drill/decision", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          drill_id: drill.drill_id,
+          scenario_id: drill.scenario.id,
+          round_index: roundIndex,
+          decision,
+          is_final: isFinal,
+          previous_decisions: decisions,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      setDecisions((prev) => [...prev, { ...decision, score: 0, feedback: data.feedback || "Decision window closed." }]);
+      setFeedback({
+        timeout: true,
+        title: "Decision window closed",
+        text: data.feedback || "The timer ran out. Review the options and continue with a deliberate choice.",
+        score: 0,
+        choiceLabel: "No decision submitted",
+      });
+      if (isFinal) {
+        setCompleted(true);
+        void loadHistory();
+      }
+    } catch {
+      setFeedback({
+        timeout: true,
+        title: "Decision window closed",
+        text: "The timer ran out. Review the options and continue with a deliberate choice.",
+        score: 0,
+        choiceLabel: "No decision submitted",
+      });
+    }
+  }, [drill, event, busy, feedback, completed, roundIndex, calibratedLoss, decisions, loadHistory]);
 
   useEffect(() => {
     if (!drill || completed || busy || feedback) return;
-    setSecondsLeft(45);
-    setRoundStartedAt(Date.now());
+    const startTimer = setTimeout(() => {
+      setSecondsLeft(45);
+      setRoundStartedAt(Date.now());
+    }, 0);
     if (timerRef.current) clearInterval(timerRef.current);
     timerRef.current = setInterval(() => {
       setSecondsLeft((s) => {
@@ -86,20 +156,36 @@ export default function CrisisDrillPage() {
       });
     }, 1000);
     return () => {
+      clearTimeout(startTimer);
       if (timerRef.current) clearInterval(timerRef.current);
     };
   }, [drill, roundIndex, completed, busy, feedback]);
 
   useEffect(() => {
     if (secondsLeft === 0 && drill && !completed && !busy && !feedback) {
-      setFeedback({ timeout: true, title: "Decision window closed", text: "The timer ran out. Review the options and continue with a deliberate choice.", score: 0, choiceLabel: "No decision submitted" });
+      const t = setTimeout(() => {
+        void submitTimeout();
+      }, 0);
+      return () => clearTimeout(t);
     }
-  }, [secondsLeft, drill, completed, busy, feedback]);
+  }, [secondsLeft, drill, completed, busy, feedback, submitTimeout]);
 
   const startDrill = useCallback(async () => {
-    setBusy(true); setVoiceError(""); setFeedback(null); setDecisions([]); setCompleted(false); setDrill(null); setRoundIndex(0);
+    setBusy(true);
+    setVoiceError("");
+    setFeedback(null);
+    setDecisions([]);
+    setCompleted(false);
+    setDrill(null);
+    setRoundIndex(0);
+    setSecondsLeft(45);
+    setRoundStartedAt(Date.now());
     try {
-      const response = await fetch("/api/drill", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ scenario_id: selectedScenario }) });
+      const response = await fetch("/api/drill", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scenario_id: selectedScenario }),
+      });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || data.message || "Could not start drill.");
       const scenario = SCENARIOS.find((item) => item.id === selectedScenario);
@@ -109,7 +195,9 @@ export default function CrisisDrillPage() {
       speak(`${scenario.name}. ${scenario.events[0].body} Your decision window is 45 seconds.`);
     } catch (error) {
       setVoiceError(error.message || "Could not start the drill.");
-    } finally { setBusy(false); }
+    } finally {
+      setBusy(false);
+    }
   }, [selectedScenario]);
 
   useEffect(() => {
@@ -117,40 +205,73 @@ export default function CrisisDrillPage() {
     const params = new URLSearchParams(window.location.search);
     if (params.get("start") !== "1") return;
     autoStartHandledRef.current = true;
-    void startDrill();
-    window.history.replaceState({}, "", window.location.pathname);
+    const timer = setTimeout(() => {
+      void startDrill();
+      window.history.replaceState({}, "", window.location.pathname);
+    }, 0);
+    return () => clearTimeout(timer);
   }, [startDrill]);
 
   const submitDecision = useCallback(async (choice, source = "tap") => {
     if (!drill || !event || busy || feedback || completed) return;
-    setBusy(true); setVoiceError("");
-    if (timerRef.current) { clearInterval(timerRef.current); timerRef.current = null; }
+    setBusy(true);
+    setVoiceError("");
+    if (timerRef.current) {
+      clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
     const secondsTaken = Math.max(0, Math.round((Date.now() - roundStartedAt) / 1000));
-    const decision = { round: roundIndex + 1, event_title: event.title, choice_id: choice.id, choice_label: choice.label, source, seconds_taken: secondsTaken, estimated_loss_pct: event.loss };
+    const decision = {
+      round: roundIndex + 1,
+      event_title: event.title,
+      choice_id: choice.id,
+      choice_label: choice.label,
+      source,
+      seconds_taken: secondsTaken,
+      estimated_loss_pct: calibratedLoss,
+    };
     try {
-      const response = await fetch("/api/drill/decision", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ drill_id: drill.drill_id, scenario_id: drill.scenario.id, round_index: roundIndex, decision, is_final: roundIndex === drill.scenario.events.length - 1, previous_decisions: decisions }) });
+      const response = await fetch("/api/drill/decision", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          drill_id: drill.drill_id,
+          scenario_id: drill.scenario.id,
+          round_index: roundIndex,
+          decision,
+          is_final: roundIndex === drill.scenario.events.length - 1,
+          previous_decisions: decisions,
+        }),
+      });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || "Could not record decision.");
       setDecisions((previous) => [...previous, { ...decision, score: data.score, feedback: data.feedback }]);
       setFeedback({ ...data, choiceLabel: choice.label, source });
       if (source === "voice") speak(`${data.feedback} Decision score ${data.score} out of 100.`);
       else speak(data.feedback);
-      if (data.completed) setCompleted(true);
+      if (data.completed) {
+        setCompleted(true);
+        void loadHistory();
+      }
     } catch (error) {
       setVoiceError(error.message || "Could not submit decision.");
-    } finally { setBusy(false); }
-  }, [drill, event, busy, feedback, completed, roundStartedAt, roundIndex, decisions]);
+    } finally {
+      setBusy(false);
+    }
+  }, [drill, event, busy, feedback, completed, roundStartedAt, roundIndex, calibratedLoss, decisions, loadHistory]);
 
   const advance = useCallback(() => {
-    if (!drill || busy) return;
-    if (completed) return;
+    if (!drill || busy || completed) return;
     setFeedback(null);
     setRoundIndex((index) => Math.min(index + 1, drill.scenario.events.length - 1));
   }, [drill, busy, completed]);
 
   const handleVoiceDecision = useCallback(() => {
     const Recognition = typeof window !== "undefined" && (window.SpeechRecognition || window.webkitSpeechRecognition);
-    if (!Recognition) { setVoiceError("Voice recognition is not supported in this browser. Use Chrome or Edge, or select a decision card."); return; }
+    if (!Recognition) {
+      setVoiceError("Voice recognition is not supported in this browser. Use Chrome or Edge, or select a decision card.");
+      return;
+    }
     if (isListening) {
       recognitionRef.current?.stop();
       setIsListening(false);
@@ -163,11 +284,21 @@ export default function CrisisDrillPage() {
     recognition.maxAlternatives = 1;
     recognitionRef.current = recognition;
     recognition.onstart = () => setIsListening(true);
-    recognition.onerror = (eventError) => { setIsListening(false); setVoiceError(eventError.error === "not-allowed" ? "Microphone permission was denied. Allow microphone access in the browser address bar." : `Voice recognition failed (${eventError.error}). You can still choose an option manually.`); };
+    recognition.onerror = (eventError) => {
+      setIsListening(false);
+      setVoiceError(
+        eventError.error === "not-allowed"
+          ? "Microphone permission was denied. Allow microphone access in the browser address bar."
+          : `Voice recognition failed (${eventError.error}). You can still choose an option manually.`
+      );
+    };
     recognition.onend = () => setIsListening(false);
     recognition.onresult = (resultEvent) => {
       const transcript = cleanTranscript(resultEvent.results?.[0]?.[0]?.transcript);
-      if (!transcript) { setVoiceError("I didn't catch that. Please try again."); return; }
+      if (!transcript) {
+        setVoiceError("I didn't catch that. Please try again.");
+        return;
+      }
       const normalized = transcript.toLowerCase();
       const choices = event?.choices || [];
       let matched = choices.find((choice) => normalized.includes(choice.label.toLowerCase()) || normalized.includes(choice.id));
@@ -177,45 +308,81 @@ export default function CrisisDrillPage() {
         else if (/\b(cash|sell everything|exit)\b/.test(normalized)) matched = choices.find((choice) => choice.id === "cash");
         else if (/\b(hedge|defensive|review|compare|risk limits|liquidity)\b/.test(normalized)) matched = choices.find((choice) => choice.id === "hedge");
       }
-      if (!matched) { setVoiceError(`I heard “${transcript}”, but couldn't map it safely to one of the available choices. Please say one option's label or tap a card.`); return; }
+      if (!matched) {
+        setVoiceError(`I heard “${transcript}”, but couldn't map it safely to one of the available choices. Please say one option's label or tap a card.`);
+        return;
+      }
       speak(`I heard: ${transcript}. Selecting ${matched.label}.`);
-      submitDecision(matched, "voice");
+      void submitDecision(matched, "voice");
     };
-    try { recognition.start(); } catch { setIsListening(false); setVoiceError("Could not start the microphone. Try again or choose a decision card."); }
+    try {
+      recognition.start();
+    } catch {
+      setIsListening(false);
+      setVoiceError("Could not start the microphone. Try again or choose a decision card.");
+    }
   }, [isListening, event, submitDecision]);
 
   const restart = useCallback(() => {
     if (timerRef.current) clearInterval(timerRef.current);
     if (recognitionRef.current) recognitionRef.current.stop();
     if (window.speechSynthesis) window.speechSynthesis.cancel();
-    setDrill(null); setRoundIndex(0); setDecisions([]); setFeedback(null); setCompleted(false); setSecondsLeft(45); setVoiceError("");
+    setDrill(null);
+    setRoundIndex(0);
+    setDecisions([]);
+    setFeedback(null);
+    setCompleted(false);
+    setSecondsLeft(45);
+    setVoiceError("");
   }, []);
 
-  const finishScore = decisions.length ? Math.round(decisions.reduce((sum, item) => sum + Number(item.score || 0), 0) / decisions.length) : 0;
+  const finishScore = decisions.length
+    ? Math.round(decisions.reduce((sum, item) => sum + Number(item.score || 0), 0) / decisions.length)
+    : 0;
 
   return (
     <>
       <PageHeader
         title="Crisis drill"
-        description="A voice-enabled crisis rehearsal. Hear a breaking scenario, make timed portfolio decisions by speaking or tapping, and review the reasoning behind each choice."
+        description="A voice-enabled crisis rehearsal calibrated to your saved portfolio. Hear a breaking scenario, make timed decisions, and review the reasoning."
         actions={<Button icon="play" onClick={startDrill} disabled={busy}>{drill ? "Restart drill" : "Start drill"}</Button>}
       />
 
       {!drill && (
-        <Panel title="Choose your drill" aside="3 rounds · 45 seconds per decision">
-          <div className="grid gap-3 md:grid-cols-3">
-            {SCENARIOS.map((scenario) => (
-              <button key={scenario.id} type="button" onClick={() => setSelectedScenario(scenario.id)} className={`rounded-xl border p-4 text-left transition ${selectedScenario === scenario.id ? "border-ultra bg-ultra/5 ring-2 ring-ultra/20" : "border-line bg-white hover:border-ultra/50"}`}>
-                <div className="flex items-center justify-between gap-2"><span className="head text-lg">{scenario.name}</span><Tag tone={scenario.level === "Hard" ? "loss" : "neutral"}>{scenario.level}</Tag></div>
-                <p className="mt-2 text-sm text-slate">{scenario.description}</p>
-              </button>
-            ))}
-          </div>
-          <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-lg bg-mist p-4">
-            <div><div className="font-semibold">Voice mode</div><p className="text-sm text-slate">{voiceSupported ? "Microphone input and spoken briefings are available in this browser." : "Spoken briefings are available; microphone recognition may require Chrome or Edge."}</p></div>
-            <Button icon="play" onClick={startDrill} disabled={busy}>{busy ? "Starting..." : "Start crisis drill"}</Button>
-          </div>
-        </Panel>
+        <div className="space-y-5">
+          <Panel title="Choose your drill" aside="3 rounds · 45 seconds per decision">
+            <div className="grid gap-3 md:grid-cols-3">
+              {SCENARIOS.map((scenario) => (
+                <button key={scenario.id} type="button" onClick={() => setSelectedScenario(scenario.id)} className={`rounded-xl border p-4 text-left transition ${selectedScenario === scenario.id ? "border-ultra bg-ultra/5 ring-2 ring-ultra/20" : "border-line bg-white hover:border-ultra/50"}`}>
+                  <div className="flex items-center justify-between gap-2"><span className="head text-lg">{scenario.name}</span><Tag tone={scenario.level === "Hard" ? "loss" : "neutral"}>{scenario.level}</Tag></div>
+                  <p className="mt-2 text-sm text-slate">{scenario.description}</p>
+                </button>
+              ))}
+            </div>
+            <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-lg bg-mist p-4">
+              <div><div className="font-semibold">Voice mode</div><p className="text-sm text-slate">{voiceSupported ? "Microphone input and spoken briefings are available in this browser." : "Spoken briefings are available; microphone recognition may require Chrome or Edge."}</p></div>
+              <Button icon="play" onClick={startDrill} disabled={busy}>{busy ? "Starting..." : "Start crisis drill"}</Button>
+            </div>
+          </Panel>
+
+          {history.length > 0 && (
+            <Panel title="Recent completed drills" aside={`${history.length} saved`}>
+              <div className="divide-y divide-line">
+                {history.slice(0, 5).map((item) => (
+                  <div key={item.id} className="flex flex-wrap items-center justify-between gap-3 py-3 text-sm">
+                    <div>
+                      <div className="font-semibold capitalize">{String(item.drill_name || item.scenario_id || "Drill").replace("-", " ")}</div>
+                      <div className="text-xs text-slate">{String(item.created_at || "").slice(0, 10)} · Final action: {item.option_chosen}</div>
+                    </div>
+                    <Tag tone={(item.average_score ?? 0) >= 80 ? "gain" : "neutral"}>
+                      {item.average_score != null ? `${item.average_score}/100` : "Saved"}
+                    </Tag>
+                  </div>
+                ))}
+              </div>
+            </Panel>
+          )}
+        </div>
       )}
 
       {voiceError && <div role="alert" className="mt-4 rounded-lg border border-ember/40 bg-ember/10 px-4 py-3 text-sm">{voiceError}</div>}
@@ -226,6 +393,7 @@ export default function CrisisDrillPage() {
             <div className="flex flex-wrap items-center justify-between gap-3"><div className="text-sm font-semibold uppercase tracking-wide">Breaking · Round {roundIndex + 1} of {drill.scenario.events.length}</div><Tag tone="loss">{secondsLeft}s left</Tag></div>
             <h2 className="head mt-2 text-2xl">{drill.scenario.name}: {event.title}</h2>
             <p className="mt-2 max-w-4xl text-base leading-relaxed">{event.body}</p>
+            <p className="mt-2 text-sm font-semibold">Estimated portfolio shock this round: {calibratedLoss}%</p>
             <div className="mt-4 h-1.5 overflow-hidden rounded-full bg-black/10"><div className="h-full rounded-full bg-ink/80 transition-all" style={{ width: `${progress}%` }} /></div>
           </div>
 
@@ -244,7 +412,7 @@ export default function CrisisDrillPage() {
                   <div className="flex justify-between gap-3"><span className="text-slate">Portfolio value</span><strong className="num">{Number(drill.portfolio.portfolio_value || 0).toLocaleString("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 0 })}</strong></div>
                   <div className="flex justify-between gap-3"><span className="text-slate">Cash balance</span><strong className="num">{Number(drill.portfolio.cash_balance || 0).toLocaleString("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 0 })}</strong></div>
                   <div className="flex justify-between gap-3"><span className="text-slate">Largest holding</span><strong className="text-right">{drill.portfolio.largest_holding || "Unavailable"}</strong></div>
-                  <div className="border-t border-line pt-3 text-xs text-slate">Price data: {String(drill.portfolio.price_status || "unknown").replaceAll("_", " ")}. Scenario losses are illustrative, not forecasts.</div>
+                  <div className="border-t border-line pt-3 text-xs text-slate">Price data: {String(drill.portfolio.price_status || "unknown").replaceAll("_", " ")}. Scenario losses are calibrated heuristics, not forecasts.</div>
                 </div>
               </Panel>
             </div>
@@ -253,7 +421,7 @@ export default function CrisisDrillPage() {
               <Panel title="What do you do?" aside="Choose by voice or tap">
                 <div className="grid gap-3 sm:grid-cols-2">
                   {event.choices.map((choice) => (
-                    <button key={choice.id} type="button" disabled={busy || Boolean(feedback)} onClick={() => submitDecision(choice, "tap")} className="group rounded-xl border border-line bg-white p-4 text-left transition hover:border-ultra hover:bg-ultra hover:text-white disabled:cursor-not-allowed disabled:opacity-60">
+                    <button key={choice.id} type="button" disabled={busy || Boolean(feedback)} onClick={() => void submitDecision(choice, "tap")} className="group rounded-xl border border-line bg-white p-4 text-left transition hover:border-ultra hover:bg-ultra hover:text-white disabled:cursor-not-allowed disabled:opacity-60">
                       <span className="head block text-xl">{choice.label}</span>
                       <span className="mt-1 block text-sm text-slate group-hover:text-ice">{choice.detail}</span>
                     </button>
@@ -298,7 +466,7 @@ export default function CrisisDrillPage() {
                   <div className="flex flex-wrap items-center justify-between gap-2"><div className="font-semibold">Round {decision.round}: {decision.event_title}</div><Tag tone={decision.score >= 80 ? "gain" : decision.score >= 60 ? "neutral" : "loss"}>{decision.score}/100</Tag></div>
                   <p className="mt-1">Your decision: {decision.choice_label}{decision.source === "voice" ? " (voice)" : ""}</p>
                   <p className="mt-2 text-sm leading-relaxed text-slate">{decision.feedback}</p>
-                  <p className="mt-2 text-xs text-slate">Illustrative scenario impact at decision time: {decision.estimated_loss_pct}% (not a live mark-to-market loss).</p>
+                  <p className="mt-2 text-xs text-slate">Portfolio-calibrated scenario impact at decision time: {decision.estimated_loss_pct}%.</p>
                 </div>
               ))}
             </div>
@@ -310,4 +478,3 @@ export default function CrisisDrillPage() {
     </>
   );
 }
-

@@ -1,16 +1,9 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState } from "react";
 
 export default function Segmented({ options, initial, value, onChange, label, className = "" }) {
   const [internalVal, setInternalVal] = useState(initial ?? options[0]);
-
-  useEffect(() => {
-    if (value !== undefined) {
-      setInternalVal(value);
-    }
-  }, [value]);
-
   const current = value !== undefined ? value : internalVal;
 
   const handleClick = (o) => {
